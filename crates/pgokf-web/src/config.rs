@@ -85,11 +85,7 @@ pub(crate) struct Cli {
     /// which becomes their OKF actor (`human:<subject>`). Name a claim the
     /// provider guarantees stable and unique: `sub` always is, while a
     /// user name or an email can be reassigned to someone else.
-    #[arg(
-        long,
-        env = "OKF_WEB_OIDC_SUBJECT_CLAIMS",
-        default_value = "preferred_username,email,sub"
-    )]
+    #[arg(long, env = "OKF_WEB_OIDC_SUBJECT_CLAIMS", default_value = "sub")]
     pub oidc_subject_claims: String,
 
     /// `oidc` mode: the claim carrying the person's groups, which
@@ -240,8 +236,9 @@ pub(crate) enum McpTokenCommand {
         /// digits, . _ - @ +).
         #[arg(long)]
         name: String,
-        /// What it may do: reader (search and read the catalog) or builder
-        /// (also build workspace plugins).
+        /// What it may do: reader (search and read), builder (also build
+        /// workspace plugins), writer (also write documents), or admin (also
+        /// manage bundles).
         #[arg(long, default_value = "reader")]
         role: String,
     },

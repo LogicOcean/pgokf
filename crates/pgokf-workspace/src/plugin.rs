@@ -887,6 +887,18 @@ fn adjacent_warning_path(path: &str) -> String {
     }
 }
 
+/// Escape a string placed inside an HTML comment so `--` or `>` cannot close
+/// the comment prematurely and inject active Markdown/HTML.
+fn escape_html_comment(text: &str) -> String {
+    text.replace("--", "\\u002d\\u002d")
+        .replace(['\r', '\n'], " ")
+}
+
+/// Escape a Markdown table cell so pipes and newlines cannot break rows.
+fn escape_md_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
 /// The machine-readable freshness line of a warning or banner: one JSON
 /// object in an HTML comment, so a generated file states the catalog's
 /// evidence without pretending to be prose.
@@ -909,7 +921,7 @@ fn freshness_json_line(
     });
     format!(
         "<!-- pgokf-stale {} -->",
-        serde_json::to_string(&evidence).unwrap_or_default()
+        escape_html_comment(&serde_json::to_string(&evidence).unwrap_or_default())
     )
 }
 
@@ -1084,17 +1096,21 @@ fn freshness_md(
             kept.len()
         );
         for (bundle_id, concept_id, freshness) in &kept {
-            let cell = |value: &Option<String>| value.as_deref().unwrap_or("—").to_owned();
+            let cell = |value: &Option<String>| {
+                value
+                    .as_deref()
+                    .map_or_else(|| "—".to_owned(), escape_md_cell)
+            };
             let _ = writeln!(
                 out,
                 "| `({}:{})` | {} | {} | {} | {} | {} | {} |",
                 bundle_id,
-                concept_id,
-                freshness.state,
+                escape_md_cell(concept_id),
+                escape_md_cell(&freshness.state),
                 if freshness.reasons.is_empty() {
                     "—".to_owned()
                 } else {
-                    freshness.reasons.join(", ")
+                    escape_md_cell(&freshness.reasons.join(", "))
                 },
                 cell(&freshness.observed_revision),
                 cell(&freshness.indexed_revision),
@@ -1121,13 +1137,13 @@ fn freshness_md(
                 out,
                 "| `({}:{})` | {} | {} | {} |",
                 concept.bundle_id,
-                concept.concept_id,
-                concept.role,
-                concept.state,
+                escape_md_cell(&concept.concept_id),
+                escape_md_cell(&concept.role),
+                escape_md_cell(&concept.state),
                 if concept.reasons.is_empty() {
                     "—".to_owned()
                 } else {
-                    concept.reasons.join(", ")
+                    escape_md_cell(&concept.reasons.join(", "))
                 },
             );
         }
@@ -1189,8 +1205,9 @@ fn relative_prefix(index_dir: &str, dir: &str) -> String {
     prefix
 }
 
-/// A directory name per bundle: its slugged name, with the id appended when
-/// two bundles slug alike, so files of different bundles never collide.
+/// A directory name per bundle: its slugged name, with the id (and a counter
+/// if still colliding with another bundle's slugged name) appended so files of
+/// different bundles never collide.
 fn bundle_directories(records: &[ConceptRecord]) -> BTreeMap<i64, String> {
     let mut names: BTreeMap<i64, &str> = BTreeMap::new();
     for r in records {
@@ -1200,11 +1217,16 @@ fn bundle_directories(records: &[ConceptRecord]) -> BTreeMap<i64, String> {
     let mut dirs = BTreeMap::new();
     for (id, name) in names {
         let base = slug(name);
-        let dir = if taken.contains(&base) {
-            format!("{base}-{id}")
-        } else {
-            base
-        };
+        let mut dir = base.clone();
+        let mut n = 0usize;
+        while taken.contains(&dir) {
+            dir = if n == 0 {
+                format!("{base}-{id}")
+            } else {
+                format!("{base}-{id}-{n}")
+            };
+            n += 1;
+        }
         taken.insert(dir.clone());
         dirs.insert(id, dir);
     }
@@ -1738,24 +1760,39 @@ const SHELL_METACHARACTERS: [char; 14] = [
     '\'', '"', '`', '$', '\\', '(', ')', '{', '}', ';', '&', '|', '<', '>',
 ];
 
-/// A base URL for the JSON API: http(s), no whitespace, no trailing slash,
-/// and nothing a shell would read as syntax.
+/// A base URL for the JSON API: http(s), bounded, named host, no credentials,
+/// no query or fragment, no whitespace, no trailing slash, and nothing a shell
+/// would read as syntax.
 fn validated_web_url(raw: Option<&str>) -> Result<Option<String>> {
     let Some(url) = raw.map(str::trim).filter(|u| !u.is_empty()) else {
         return Ok(None);
     };
-    if (url.starts_with("http://") || url.starts_with("https://"))
-        && url
+    if url.len() > MCP_URL_MAX {
+        return Err(anyhow!(
+            "web URL is {} characters; the most is {MCP_URL_MAX}",
+            url.len()
+        ));
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return Err(anyhow!("web URL {url:?} is not an http(s) URL"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains('@')
+        || rest.contains(['?', '#'])
+        || !url
             .chars()
             .all(|c| c.is_ascii_graphic() && !SHELL_METACHARACTERS.contains(&c))
     {
-        Ok(Some(url.trim_end_matches('/').to_owned()))
-    } else {
-        Err(anyhow!(
-            "web URL {url:?} is not an http(s) URL, or holds a character a shell would read as \
-             syntax"
-        ))
+        return Err(anyhow!(
+            "web URL {url:?} is not a clean http(s) base URL, or holds a character a shell would \
+             read as syntax"
+        ));
     }
+    Ok(Some(url.trim_end_matches('/').to_owned()))
 }
 
 /// The longest an endpoint may be. Every other free-text option is bounded;
@@ -2020,21 +2057,31 @@ const OKF_SH: &str = r#"#!/bin/sh
 # okf.sh - query the pgokf catalog through its JSON API (generated by pgokf-workspace).
 # Usage: okf.sh search <query> [limit] | get <bundle_id> <concept_id> | graph <bundle_id> <concept_id> [hops] | bundles | health
 # Needs curl; set OKF_WEB_URL to the pgokf-web base URL (default: __DEFAULT_URL__).
+# When pgokf-web requires authentication, set OKF_WEB_TOKEN or OKF_WEB_COOKIE.
 set -eu
 # Single-quoted: the shell expands nothing inside, so the URL below is data
 # whatever it contains.
 OKF_DEFAULT_URL='__DEFAULT_URL__'
 BASE="${OKF_WEB_URL:-$OKF_DEFAULT_URL}"
 enc() { printf '%s' "$1" | od -An -tx1 -v | tr -d ' \n' | sed 's/\([0-9a-f][0-9a-f]\)/%\1/g'; }
+fetch() {
+  if [ -n "${OKF_WEB_TOKEN:-}" ]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$OKF_WEB_TOKEN" | curl -fsS -K - "$1"
+  elif [ -n "${OKF_WEB_COOKIE:-}" ]; then
+    printf 'header = "Cookie: %s"\n' "$OKF_WEB_COOKIE" | curl -fsS -K - "$1"
+  else
+    curl -fsS "$1"
+  fi
+}
 case "${1:-}" in
   search) [ $# -ge 2 ] || { echo 'usage: okf.sh search <query> [limit]' >&2; exit 2; }
-    curl -fsS "$BASE/api/search?q=$(enc "$2")&limit=${3:-20}" ;;
+    fetch "$BASE/api/search?q=$(enc "$2")&limit=$(enc "${3:-20}")" ;;
   get) [ $# -ge 3 ] || { echo 'usage: okf.sh get <bundle_id> <concept_id>' >&2; exit 2; }
-    curl -fsS "$BASE/api/concepts/$2/$3" ;;
+    fetch "$BASE/api/concepts/$(enc "$2")/$(enc "$3")" ;;
   graph) [ $# -ge 3 ] || { echo 'usage: okf.sh graph <bundle_id> <concept_id> [hops]' >&2; exit 2; }
-    curl -fsS "$BASE/api/graph/$2/$3?hops=${4:-2}" ;;
-  bundles) curl -fsS "$BASE/api/bundles" ;;
-  health) curl -fsS "$BASE/api/health" ;;
+    fetch "$BASE/api/graph/$(enc "$2")/$(enc "$3")?hops=$(enc "${4:-2}")" ;;
+  bundles) fetch "$BASE/api/bundles" ;;
+  health) fetch "$BASE/api/health" ;;
   *) echo 'usage: okf.sh search|get|graph|bundles|health ...' >&2; exit 2 ;;
 esac
 echo
@@ -2411,8 +2458,8 @@ fn agents_md(
     let _ = write!(
         out,
         "<!-- Generated by pgokf-workspace from the {} catalog ({}); merge into your own AGENTS.md as needed. -->\n\n",
-        options.catalog_name,
-        selection.describe()
+        escape_html_comment(&options.catalog_name),
+        escape_html_comment(&selection.describe())
     );
     let _ = write!(
         out,

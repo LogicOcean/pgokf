@@ -45,6 +45,25 @@ log() { printf '%s pgokf-restore: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&
 die() { log "error: $*"; exit 1; }
 
 [ -r "${archive}" ] || die "archive ${archive} is not readable"
+
+# Verify the companion SHA-256 checksum manifest when present (or always when
+# PGOKF_RESTORE_REQUIRE_CHECKSUM=1). Fail closed on any mismatch so corrupted
+# or tampered backup archives are never restored.
+checksum_file="${archive%.dump}.sha256"
+if [ -r "${checksum_file}" ]; then
+  archive_dir="$(dirname "${archive}")"
+  archive_base="$(basename "${archive}")"
+  expected_line="$(grep -F "  ${archive_base}" "${checksum_file}" | head -n 1 || true)"
+  [ -n "${expected_line}" ] || die "checksum file ${checksum_file} does not list ${archive_base}"
+  (cd "${archive_dir}" && printf '%s\n' "${expected_line}" | sha256sum -c --status -) \
+    || die "SHA-256 checksum verification failed for ${archive}"
+  log "verified SHA-256 checksum for ${archive_base}"
+elif [ "${PGOKF_RESTORE_REQUIRE_CHECKSUM:-0}" = "1" ]; then
+  die "checksum file ${checksum_file} is missing (PGOKF_RESTORE_REQUIRE_CHECKSUM=1)"
+else
+  log "warning: no checksum file ${checksum_file} alongside ${archive}; skipping SHA-256 verification"
+fi
+
 pg_restore --list "${archive}" > /dev/null 2>&1 || die "${archive} is not a pg_dump custom-format archive"
 
 has_extension() {

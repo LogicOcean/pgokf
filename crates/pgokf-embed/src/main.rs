@@ -35,8 +35,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
-use crate::db::PendingConcept;
-use pgokf_companion::embeddings::EmbeddingsClient;
+use crate::db::{EmbeddingPolicy, PendingConcept};
+use pgokf_companion::embeddings::{EmbeddingsClient, is_bad_request};
 
 /// Command-line / environment configuration for one embedding run.
 ///
@@ -78,6 +78,12 @@ struct Cli {
     /// configuration key read from `pgokf.get_config`.
     #[arg(long, env = "OKF_EMBED_DIM")]
     dim: Option<i32>,
+
+    /// Optional Matryoshka `dimensions` field passed in the embedding request
+    /// body (for example `1536` with `text-embedding-3-large` to stay under
+    /// pgvector's 2000-dimension HNSW cap).
+    #[arg(long, env = "OKF_EMBED_DIMENSIONS")]
+    dimensions: Option<usize>,
 
     /// Number of concepts embedded per HTTP request.
     #[arg(long, env = "OKF_EMBED_BATCH", default_value_t = 32)]
@@ -128,11 +134,15 @@ impl Cli {
 /// Validate the configuration and dispatch to the one-shot or watch-daemon flow.
 async fn run(cli: Cli) -> Result<()> {
     validate(&cli)?;
+    let embeddings_client =
+        EmbeddingsClient::new(&cli.endpoint, cli.model.clone(), cli.api_key.clone())
+            .context("building the embeddings client")?
+            .with_dimensions(cli.dimensions);
 
     if cli.watch {
-        run_watch(&cli).await
+        run_watch(&cli, &embeddings_client).await
     } else {
-        let embedded = run_pass(&cli).await?;
+        let embedded = run_pass(&cli, &embeddings_client).await?;
         if embedded == 0 {
             println!("pgokf-embed: no concepts need an embedding; nothing to do");
         } else {
@@ -150,16 +160,58 @@ fn validate(cli: &Cli) -> Result<()> {
     if cli.max_chars == 0 {
         bail!("--max-chars must be at least 1");
     }
+    if cli.dimensions == Some(0) {
+        bail!("--dimensions must be at least 1");
+    }
     if cli.watch && cli.interval == 0 {
         bail!("--interval must be at least 1 second");
     }
     Ok(())
 }
 
+/// Refuse to run if this worker's CLI parameters conflict with the catalog's
+/// pinned embedding policy (preventing an infinite paid-API re-embedding loop).
+fn check_policy_alignment(cli: &Cli, policy: &EmbeddingPolicy) -> Result<i32> {
+    if let Some(dim) = cli.dim
+        && dim != policy.dim
+    {
+        bail!(
+            "--dim ({dim}) disagrees with catalog policy embedding_dim ({}); \
+             align --dim or update pgokf.set_config('embedding_dim', ...) first",
+            policy.dim
+        );
+    }
+    if let Some(dimensions) = cli.dimensions
+        && i32::try_from(dimensions).ok() != Some(policy.dim)
+    {
+        bail!(
+            "--dimensions ({dimensions}) disagrees with catalog policy embedding_dim ({})",
+            policy.dim
+        );
+    }
+    if !policy.model.is_empty() && cli.model != policy.model {
+        bail!(
+            "--model ('{}') disagrees with pinned catalog policy embedding_model ('{}'); \
+             refusing to embed to prevent an infinite re-embedding loop",
+            cli.model,
+            policy.model
+        );
+    }
+    let contract = db::render_contract(cli.max_chars);
+    if !policy.contract.is_empty() && contract != policy.contract {
+        bail!(
+            "worker render contract ('{contract}') disagrees with pinned catalog policy \
+             embedding_contract ('{}'); align --max-chars or update embedding_contract",
+            policy.contract
+        );
+    }
+    Ok(policy.dim)
+}
+
 /// Watch daemon: embed whatever is pending now, then again every interval,
 /// until SIGINT / SIGTERM. Each pass opens its own connection so a database
 /// restart between passes is survived rather than poisoning a long-lived link.
-async fn run_watch(cli: &Cli) -> Result<()> {
+async fn run_watch(cli: &Cli, embeddings_client: &EmbeddingsClient) -> Result<()> {
     eprintln!(
         "pgokf-embed: watching for concepts without an embedding every {}s (SIGINT/SIGTERM to stop)",
         cli.interval,
@@ -169,7 +221,7 @@ async fn run_watch(cli: &Cli) -> Result<()> {
     pgokf_companion::daemon::run(
         Duration::from_secs(cli.interval),
         async || {
-            let embedded = run_pass(cli).await?;
+            let embedded = run_pass(cli, embeddings_client).await?;
             if embedded > 0 {
                 eprintln!("pgokf-embed: watch pass stored {embedded} embedding(s)");
             }
@@ -187,12 +239,12 @@ async fn run_watch(cli: &Cli) -> Result<()> {
 /// One complete pass: connect, resolve the target dimension, find concepts
 /// that need an embedding, embed them in batches, and close the connection.
 /// Returns the number of embeddings stored.
-async fn run_pass(cli: &Cli) -> Result<usize> {
+async fn run_pass(cli: &Cli, embeddings_client: &EmbeddingsClient) -> Result<usize> {
     let (pg_client, connection_handle) = pgokf_pgconn::connect(&cli.database_url, cli.tls)
         .await
         .context("connecting to PostgreSQL")?;
 
-    let result = embed_all(cli, &pg_client).await;
+    let result = embed_all(cli, &pg_client, embeddings_client).await;
 
     // Drop the client so the connection future completes, then join it, before
     // surfacing any embedding error.
@@ -205,7 +257,15 @@ async fn run_pass(cli: &Cli) -> Result<usize> {
 
 /// The core embedding workflow, factored out so the connection lifecycle in
 /// [`run_pass`] stays linear. Returns the number of embeddings stored.
-async fn embed_all(cli: &Cli, pg_client: &tokio_postgres::Client) -> Result<usize> {
+async fn embed_all(
+    cli: &Cli,
+    pg_client: &tokio_postgres::Client,
+    embeddings_client: &EmbeddingsClient,
+) -> Result<usize> {
+    pg_client
+        .batch_execute("SET statement_timeout = '60s'; SET lock_timeout = '15s';")
+        .await
+        .context("setting PostgreSQL timeouts")?;
     if let Some(tenant) = &cli.tenant {
         pgokf_pgconn::set_tenant(pg_client, tenant).await?;
     }
@@ -213,34 +273,77 @@ async fn embed_all(cli: &Cli, pg_client: &tokio_postgres::Client) -> Result<usiz
     let policy = db::embedding_policy(pg_client)
         .await
         .context("resolving the embedding policy")?;
-    let dim = cli.dim.unwrap_or(policy.dim);
-
-    let pending = db::pending_concepts(pg_client, cli.bundle, &policy).await?;
-    if pending.is_empty() {
-        return Ok(0);
-    }
-
-    eprintln!(
-        "pgokf-embed: {} concept(s) need an embedding (dim={dim}, batch={}, model={})",
-        pending.len(),
-        cli.batch_size,
-        cli.model,
-    );
-
-    let embeddings_client =
-        EmbeddingsClient::new(&cli.endpoint, cli.model.clone(), cli.api_key.clone())
-            .context("building the embeddings client")?;
+    let dim = check_policy_alignment(cli, &policy)?;
 
     let mut embedded = 0_usize;
-    for batch in pending.chunks(cli.batch_size) {
-        embedded += embed_batch(cli, pg_client, &embeddings_client, dim, batch).await?;
+    let mut cursor: Option<(i64, String)> = None;
+    loop {
+        let after = cursor.as_ref().map(|(b, id)| (*b, id.as_str()));
+        let page = db::pending_concepts_page(
+            pg_client,
+            cli.bundle,
+            &policy,
+            after,
+            db::PENDING_PAGE_LIMIT,
+        )
+        .await?;
+        if page.is_empty() {
+            break;
+        }
+        if let Some(last) = page.last() {
+            cursor = Some((last.bundle_id, last.concept_id.clone()));
+        }
+
         eprintln!(
-            "pgokf-embed: embedded {embedded}/{} concept(s)",
-            pending.len()
+            "pgokf-embed: processing page of {} pending concept(s) (dim={dim}, batch={}, model={})",
+            page.len(),
+            cli.batch_size,
+            cli.model,
         );
+
+        for batch in page.chunks(cli.batch_size) {
+            embedded +=
+                embed_batch_resilient(cli, pg_client, embeddings_client, dim, batch).await?;
+        }
     }
 
     Ok(embedded)
+}
+
+/// Embed a batch, bisecting on HTTP 400 Bad Request so a single poison-pill
+/// concept (e.g. exceeding model token limits) is logged and skipped without
+/// starving every concept sorted after it.
+async fn embed_batch_resilient(
+    cli: &Cli,
+    pg_client: &tokio_postgres::Client,
+    embeddings_client: &EmbeddingsClient,
+    dim: i32,
+    batch: &[PendingConcept],
+) -> Result<usize> {
+    let mut queue: Vec<&[PendingConcept]> = vec![batch];
+    let mut stored_total = 0_usize;
+    while let Some(slice) = queue.pop() {
+        if slice.is_empty() {
+            continue;
+        }
+        match embed_batch(cli, pg_client, embeddings_client, dim, slice).await {
+            Ok(stored) => stored_total += stored,
+            Err(error) if is_bad_request(&error) && slice.len() > 1 => {
+                let mid = slice.len() / 2;
+                queue.push(&slice[mid..]);
+                queue.push(&slice[..mid]);
+            }
+            Err(error) if is_bad_request(&error) => {
+                let bad = &slice[0];
+                eprintln!(
+                    "pgokf-embed: skipping concept {}:{} after HTTP 400 from embeddings endpoint: {error:#}",
+                    bad.bundle_id, bad.concept_id
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(stored_total)
 }
 
 /// Embed one batch of concepts and store each returned vector through the
@@ -380,5 +483,30 @@ mod tests {
             validate(&no_chars).expect_err("zero chars").to_string(),
             "--max-chars must be at least 1"
         );
+    }
+
+    #[test]
+    fn check_policy_alignment_refuses_model_contract_or_dim_mismatch() {
+        let cli = parse(&[]);
+        let pinned_other_model = EmbeddingPolicy {
+            dim: 1536,
+            model: "other-model".to_owned(),
+            contract: String::new(),
+        };
+        assert!(check_policy_alignment(&cli, &pinned_other_model).is_err());
+
+        let pinned_other_contract = EmbeddingPolicy {
+            dim: 1536,
+            model: "test-model".to_owned(),
+            contract: "pgokf-embed/v1/max-chars:4000".to_owned(),
+        };
+        assert!(check_policy_alignment(&cli, &pinned_other_contract).is_err());
+
+        let matching = EmbeddingPolicy {
+            dim: 1536,
+            model: "test-model".to_owned(),
+            contract: "pgokf-embed/v1/max-chars:8000".to_owned(),
+        };
+        assert_eq!(check_policy_alignment(&cli, &matching).unwrap(), 1536);
     }
 }

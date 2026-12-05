@@ -1747,14 +1747,7 @@ pub async fn load_sources<C: GenericClient>(
     // member) before being refused.
     let mut loaded: u64 = 0;
     for (index, record) in records.iter_mut().enumerate() {
-        vanished[index] = !load_one(client, record).await?;
-        loaded = loaded.saturating_add(record_bytes(record));
-        if loaded > MAX_CONTENT_BYTES {
-            return Err(anyhow!(
-                "the selection loads more than {MAX_CONTENT_BYTES} bytes; a build takes at \
-                 most that. Narrow the selection."
-            ));
-        }
+        vanished[index] = !load_one(client, record, &mut loaded).await?;
     }
     let mut index = 0;
     records.retain(|r| {
@@ -1810,14 +1803,29 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
+fn account_loaded_bytes(loaded: &mut u64, added: usize) -> Result<()> {
+    *loaded = loaded.saturating_add(u64::try_from(added).unwrap_or(u64::MAX));
+    if *loaded > MAX_CONTENT_BYTES {
+        return Err(anyhow!(
+            "the selection loads more than {MAX_CONTENT_BYTES} bytes; a build takes at \
+             most that. Narrow the selection."
+        ));
+    }
+    Ok(())
+}
+
 /// Load one record's bytes: a skill package, a resource selected on its own,
 /// or any other concept from its stored source (or reconstructed from the
 /// indexed fields when the catalog keeps none). Returns `false` when the
 /// concept or resource vanished between resolving and loading, so the caller
 /// drops it.
-async fn load_one<C: GenericClient>(client: &C, record: &mut ConceptRecord) -> Result<bool> {
+async fn load_one<C: GenericClient>(
+    client: &C,
+    record: &mut ConceptRecord,
+    loaded: &mut u64,
+) -> Result<bool> {
     if record.package.is_some() {
-        return load_package(client, record).await;
+        return load_package(client, record, loaded).await;
     }
     if let Some(resource) = record.resource.clone() {
         return match resource_bytes(
@@ -1829,6 +1837,7 @@ async fn load_one<C: GenericClient>(client: &C, record: &mut ConceptRecord) -> R
         .await?
         {
             Some(bytes) => {
+                account_loaded_bytes(loaded, bytes.len())?;
                 verify_sha256(&bytes, &resource.sha256, &record.concept_id)?;
                 record.bytes = bytes;
                 record.exact = true;
@@ -1840,6 +1849,7 @@ async fn load_one<C: GenericClient>(client: &C, record: &mut ConceptRecord) -> R
     let source = stored_source(client, record.bundle_id, &record.concept_id).await?;
     match source {
         Some(bytes) => {
+            account_loaded_bytes(loaded, bytes.len())?;
             record.bytes = bytes;
             record.exact = !record.bytes.is_empty();
         }
@@ -1855,25 +1865,13 @@ async fn load_one<C: GenericClient>(client: &C, record: &mut ConceptRecord) -> R
             .context("reading a concept's indexed text")?
             .map(|row| row.try_get(0))
             .transpose()?;
-        record.bytes = body
+        let bytes = body
             .map(|b| reconstruct(record, &b).into_bytes())
             .unwrap_or_default();
+        account_loaded_bytes(loaded, bytes.len())?;
+        record.bytes = bytes;
     }
     Ok(true)
-}
-
-/// The bytes one loaded record contributes to the build: its own content
-/// plus, for a package, every resource it carries.
-fn record_bytes(record: &ConceptRecord) -> u64 {
-    let members: u64 = record.package.as_ref().map_or(0, |p| {
-        p.resources
-            .iter()
-            .map(|f| u64::try_from(f.bytes.len()).unwrap_or(u64::MAX))
-            .fold(0_u64, u64::saturating_add)
-    });
-    u64::try_from(record.bytes.len())
-        .unwrap_or(u64::MAX)
-        .saturating_add(members)
 }
 
 /// Fill a skill record with its exact manifest and every resource's bytes.
@@ -1881,24 +1879,25 @@ fn record_bytes(record: &ConceptRecord) -> u64 {
 /// resolving and loading, so the caller drops the record. A listed member
 /// that cannot be read, or whose bytes no longer hash as listed, is an error:
 /// the catalog changed under the build and the tree would mix versions.
-async fn load_package<C: GenericClient>(client: &C, record: &mut ConceptRecord) -> Result<bool> {
-    let row = match client
-        .query_opt(
-            "SELECT s.skill_md, s.package_root, s.package_hash, s.agent_skill->>'name', s.resources
-             FROM pgokf.get_skill($1, $2) AS s",
-            &[&record.bundle_id, &record.concept_id],
-        )
-        .await
-    {
-        Ok(row) => row,
-        Err(error) if is_invalid_parameter(&error) => None,
-        Err(error) => return Err(error).context("reading a skill package"),
-    };
+async fn load_package<C: GenericClient>(
+    client: &C,
+    record: &mut ConceptRecord,
+    loaded: &mut u64,
+) -> Result<bool> {
+    let row = query_opt_allowing_22023(
+        client,
+        "SELECT s.skill_md, s.package_root, s.package_hash, s.agent_skill->>'name', s.resources
+         FROM pgokf.get_skill($1, $2) AS s",
+        &[&record.bundle_id, &record.concept_id],
+        "reading a skill package",
+    )
+    .await?;
     let Some(row) = row else {
         record.bytes.clear();
         return Ok(false);
     };
     let skill_md: Vec<u8> = row.try_get(0)?;
+    account_loaded_bytes(loaded, skill_md.len())?;
     let root: String = row.try_get(1)?;
     let hash: String = row.try_get(2)?;
     let name: Option<String> = row.try_get(3)?;
@@ -1929,6 +1928,7 @@ async fn load_package<C: GenericClient>(client: &C, record: &mut ConceptRecord) 
                 record.concept_id
             ));
         };
+        account_loaded_bytes(loaded, bytes.len())?;
         verify_sha256(&bytes, &sha256, &concept_id)?;
         resources.push(ResourceFile {
             concept_id,
@@ -1970,60 +1970,68 @@ async fn resource_bytes<C: GenericClient>(
     } else {
         "SELECT (pgokf.get_reference($1, $2)).exact_bytes"
     };
-    match client.query_opt(sql, &[&bundle_id, &concept_id]).await {
-        Ok(Some(row)) => Ok(row.try_get::<_, Option<Vec<u8>>>(0)?),
-        Ok(None) => Ok(None),
-        Err(error) if is_invalid_parameter(&error) => Ok(None),
-        Err(error) => Err(error).context("reading a package resource"),
-    }
+    let row = query_opt_allowing_22023(
+        client,
+        sql,
+        &[&bundle_id, &concept_id],
+        "reading a package resource",
+    )
+    .await?;
+    row.map(|r| r.try_get::<_, Option<Vec<u8>>>(0))
+        .transpose()
+        .context("reading a package resource")
+        .map(Option::flatten)
 }
 
 /// One concept's stored source through the audited reader; `None` when the
 /// catalog keeps no source for it (the reader's documented 22023), or when
 /// the concept vanished between resolving and loading.
-///
-/// The reader raises "no stored source" as an error, and any error aborts
-/// the surrounding transaction - catching it client-side does not make the
-/// build's snapshot usable again (SQLSTATE 25P02). So inside a transaction
-/// the read runs under a savepoint that is rolled back when the reader
-/// raises, leaving the snapshot live for the indexed-text fallback.
-/// On a plain client (autocommit) no savepoint exists and catching the
-/// error is already enough; the savepoint statement itself failing is how
-/// that case is detected.
 async fn stored_source<C: GenericClient>(
     client: &C,
     bundle_id: i64,
     concept_id: &str,
 ) -> Result<Option<Vec<u8>>> {
+    let row = query_opt_allowing_22023(
+        client,
+        "SELECT pgokf.get_concept_source($1, $2)",
+        &[&bundle_id, &concept_id],
+        "reading a concept's stored source",
+    )
+    .await?;
+    row.map(|r| r.try_get::<_, Option<Vec<u8>>>(0))
+        .transpose()
+        .context("reading a concept's stored source")
+        .map(Option::flatten)
+}
+
+/// Run an audited single-row read under a savepoint (when inside a
+/// transaction) so `PostgreSQL` `22023` ("no such concept" / "no stored source")
+/// rolls back only the subtransaction instead of aborting the surrounding
+/// `REPEATABLE READ` build snapshot with `25P02`.
+async fn query_opt_allowing_22023<C: GenericClient>(
+    client: &C,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    context: &'static str,
+) -> Result<Option<tokio_postgres::Row>> {
     const SAVEPOINT: &str = "SAVEPOINT pgokf_workspace_source_read";
     const ROLLBACK: &str = "ROLLBACK TO SAVEPOINT pgokf_workspace_source_read";
     const RELEASE: &str = "RELEASE SAVEPOINT pgokf_workspace_source_read";
     let savepoint = client.batch_execute(SAVEPOINT).await.is_ok();
-    let read = client
-        .query_opt(
-            "SELECT pgokf.get_concept_source($1, $2)",
-            &[&bundle_id, &concept_id],
-        )
-        .await;
-    let outcome = match read {
-        Ok(Some(row)) => row
-            .try_get::<_, Option<Vec<u8>>>(0)
-            .context("reading a concept's stored source"),
-        Ok(None) => Ok(None),
-        // invalid_parameter_value: no source stored for this concept (or no
-        // such visible concept).
+    let outcome = match client.query_opt(sql, params).await {
+        Ok(row) => Ok(row),
         Err(error) if is_invalid_parameter(&error) => {
             if savepoint {
                 client
                     .batch_execute(ROLLBACK)
                     .await
-                    .context("recovering the catalog snapshot after a missing source")?;
+                    .context("recovering the catalog snapshot after a missing resource")?;
             }
             Ok(None)
         }
-        Err(error) => Err(error).context("reading a concept's stored source"),
+        Err(error) => Err(error).context(context),
     };
-    if savepoint {
+    if savepoint && outcome.is_ok() {
         client
             .batch_execute(RELEASE)
             .await

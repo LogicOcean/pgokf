@@ -7,7 +7,7 @@
 --
 --   psql -v bundle_path=/abs/path/to/examples/sample-bundle -f quickstart.sql
 --
--- Registration requires membership in pgokf_admin.
+-- Registration requires membership in pgokf_writer (or pgokf_admin).
 
 CREATE EXTENSION IF NOT EXISTS pgokf;
 
@@ -35,6 +35,6 @@ FROM pgokf.concept_neighbors('runbooks/database-failover', 2)
 ORDER BY hops, neighbor_id;
 
 -- Inspect the provenance projection (only concepts with provenance frontmatter).
-SELECT concept_id, generated_by, verified, verification_method, freshness
+SELECT concept_id, generated_by, trust_tier, status, stale_after
 FROM pgokf.concept_provenance
 ORDER BY concept_id;

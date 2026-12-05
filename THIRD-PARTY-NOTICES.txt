@@ -26,7 +26,7 @@ the complete file with the checksum-pinned cargo-about binary:
       notices-render . /path/to/pinned/cargo-about > THIRD-PARTY-NOTICES.txt
 
   Apache License 2.0: 349 crate(s)
-  MIT License: 120 crate(s)
+  MIT License: 122 crate(s)
   ISC License: 23 crate(s)
   Unicode License v3: 19 crate(s)
   GNU Affero General Public License v3.0 only: 13 crate(s)
@@ -42,19 +42,19 @@ GNU Affero General Public License v3.0 only
 ================================================================================
 
 Used by:
-  - pgokf 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - okf-parser 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - okf-sync 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-companion 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-confluence 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-embed 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-ingest 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-mcp 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-pgconn 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-process-handle 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-verifier 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-web 0.7.0  (https://github.com/LogicOcean/pgokf)
-  - pgokf-workspace 0.7.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - okf-parser 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - okf-sync 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-companion 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-confluence 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-embed 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-ingest 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-mcp 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-pgconn 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-process-handle 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-verifier 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-web 0.8.0  (https://github.com/LogicOcean/pgokf)
+  - pgokf-workspace 0.8.0  (https://github.com/LogicOcean/pgokf)
 
 GNU AFFERO GENERAL PUBLIC LICENSE
 Version 3, 19 November 2007
@@ -1879,19 +1879,19 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-  - arrow-arith 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-array 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-buffer 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-cast 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-data 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-ipc 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-ord 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-row 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-schema 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-select 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow-string 59.3.2  (https://github.com/apache/arrow-rs)
-  - arrow 59.3.2  (https://github.com/apache/arrow-rs)
-  - parquet 59.3.2  (https://github.com/apache/arrow-rs)
+  - arrow-arith 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-array 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-buffer 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-cast 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-data 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-ipc 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-ord 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-row 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-schema 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-select 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow-string 59.3.3  (https://github.com/apache/arrow-rs)
+  - arrow 59.3.3  (https://github.com/apache/arrow-rs)
+  - parquet 59.3.3  (https://github.com/apache/arrow-rs)
 
 
                                  Apache License
@@ -4241,7 +4241,7 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-  - ammonia 4.1.9  (https://github.com/rust-ammonia/ammonia)
+  - ammonia 4.2.6  (https://github.com/rust-ammonia/ammonia)
   - anstream 1.0.0  (https://github.com/rust-cli/anstyle.git)
   - anstyle-parse 1.0.0  (https://github.com/rust-cli/anstyle.git)
   - anstyle-query 1.1.5  (https://github.com/rust-cli/anstyle.git)
@@ -6208,7 +6208,7 @@ Used by:
   - hashbrown 0.17.1  (https://github.com/rust-lang/hashbrown)
   - heck 0.5.0  (https://github.com/withoutboats/heck)
   - hermit-abi 0.5.3  (https://github.com/hermit-os/hermit-rs)
-  - html5ever 0.39.0  (https://github.com/servo/html5ever)
+  - html5ever 0.40.1  (https://github.com/servo/html5ever)
   - httparse 1.10.1  (https://github.com/seanmonstar/httparse)
   - hyper-rustls 0.27.9  (https://github.com/rustls/hyper-rustls)
   - idna 1.1.0  (https://github.com/servo/rust-url/)
@@ -6223,7 +6223,7 @@ Used by:
   - lock_api 0.4.14  (https://github.com/Amanieu/parking_lot)
   - log 0.4.34  (https://github.com/rust-lang/log)
   - maplit 1.0.2  (https://github.com/bluss/maplit)
-  - markup5ever 0.39.0  (https://github.com/servo/html5ever)
+  - markup5ever 0.40.0  (https://github.com/servo/html5ever)
   - mime 0.3.17  (https://github.com/hyperium/mime)
   - num-bigint 0.4.8  (https://github.com/rust-num/num-bigint)
   - num-bigint 0.5.1  (https://github.com/rust-num/num-bigint)
@@ -6260,8 +6260,8 @@ Used by:
   - smallvec 1.15.2  (https://github.com/servo/rust-smallvec)
   - socket2 0.6.5  (https://github.com/rust-lang/socket2)
   - stable_deref_trait 1.2.1  (https://github.com/storyyeller/stable_deref_trait)
-  - string_cache 0.9.0  (https://github.com/servo/string-cache)
-  - string_cache_codegen 0.6.1  (https://github.com/servo/string-cache)
+  - string_cache 0.11.0  (https://github.com/servo/string-cache)
+  - string_cache_codegen 0.11.2  (https://github.com/servo/string-cache)
   - symlink 0.1.0  (https://gitlab.com/chris-morgan/symlink)
   - tempfile 3.27.0  (https://github.com/Stebalien/tempfile)
   - tendril 0.5.1  (https://github.com/servo/html5ever)
@@ -6285,7 +6285,7 @@ Used by:
   - wasm-bindgen-shared 0.2.127  (https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
   - wasm-bindgen 0.2.127  (https://github.com/wasm-bindgen/wasm-bindgen)
   - web-sys 0.3.104  (https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys)
-  - web_atoms 0.2.6  (https://github.com/servo/html5ever)
+  - web_atoms 0.3.0  (https://github.com/servo/html5ever)
   - wiremock 0.6.5  (https://github.com/LukeMathWalker/wiremock-rs)
   - wit-bindgen 0.57.1  (https://github.com/bytecodealliance/wit-bindgen)
 
@@ -8041,7 +8041,7 @@ Used by:
   - objc2-io-kit 0.3.2  (https://github.com/madsmtm/objc2)
   - objc2-open-directory 0.3.2  (https://github.com/madsmtm/objc2)
   - objc2-system-configuration 0.3.2  (https://github.com/madsmtm/objc2)
-  - pin-project-lite 0.2.17  (https://github.com/taiki-e/pin-project-lite)
+  - pin-project-lite 0.2.19  (https://github.com/taiki-e/pin-project-lite)
   - proc-macro2 1.0.107  (https://github.com/dtolnay/proc-macro2)
   - quote 1.0.47  (https://github.com/dtolnay/quote)
   - r-efi 5.3.0  (https://github.com/r-efi/r-efi)
@@ -10840,7 +10840,7 @@ MIT License
 ================================================================================
 
 Used by:
-  - arrow-array 59.3.2  (https://github.com/apache/arrow-rs)
+  - arrow-array 59.3.3  (https://github.com/apache/arrow-rs)
 
 MIT License
 
@@ -11401,9 +11401,11 @@ MIT License
 
 Used by:
   - phf 0.13.1  (https://github.com/rust-phf/rust-phf)
-  - phf_codegen 0.13.1  (https://github.com/rust-phf/rust-phf)
-  - phf_generator 0.13.1  (https://github.com/rust-phf/rust-phf)
+  - phf 0.14.0  (https://github.com/rust-phf/rust-phf)
+  - phf_codegen 0.14.0  (https://github.com/rust-phf/rust-phf)
+  - phf_generator 0.14.0  (https://github.com/rust-phf/rust-phf)
   - phf_shared 0.13.1  (https://github.com/rust-phf/rust-phf)
+  - phf_shared 0.14.0  (https://github.com/rust-phf/rust-phf)
 
 The MIT License (MIT)
 
@@ -12304,7 +12306,7 @@ Mozilla Public License 2.0
 ================================================================================
 
 Used by:
-  - cssparser 0.37.0  (https://github.com/servo/rust-cssparser)
+  - cssparser 0.38.0  (https://github.com/servo/rust-cssparser)
 
 Mozilla Public License Version 2.0
 ==================================

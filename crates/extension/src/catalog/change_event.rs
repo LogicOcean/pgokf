@@ -831,6 +831,10 @@ fn ack_impl(event_id: i64, producer: &str, acceptance_key: &str) -> Result<bool,
                 ))
             }
         }
+        Some((status, _, _)) if status != "claimed" => Err(CatalogError::invalid_parameter(
+            format!("catalog change event {event_id} is not currently claimed"),
+            Path::new(""),
+        )),
         Some((_, claimed_by, _)) if claimed_by.as_deref() != Some(producer) => {
             Err(CatalogError::insufficient_privilege(
                 format!("catalog change event {event_id} is not claimed by producer {producer}"),

@@ -162,10 +162,10 @@ fn spi_error(context: &'static str) -> impl Fn(pgrx::spi::Error) -> CatalogError
 /// use a `vector`-typed expression - so it is safe to call before any SQL that
 /// would fail to parse when `pgvector` is absent.
 fn pgvector_installed() -> Result<bool, CatalogError> {
-    Spi::get_one::<bool>(
+    crate::catalog::spi_read::get_one_opt::<bool>(
         "SELECT pg_catalog.count(*) > 0 FROM pg_catalog.pg_extension WHERE extname = 'vector'",
-    )
-    .map_err(spi_error("failed to check for the pgvector extension"))?
+        "failed to check for the pgvector extension",
+    )?
     .ok_or_else(|| CatalogError::internal("pgvector probe returned no row", Path::new("")))
 }
 
@@ -376,6 +376,30 @@ fn read_result_hits(table: SpiTupleTable) -> Result<Vec<SearchHit>, CatalogError
 /// as `$1` (never interpolated). Both the stored column and the query vector
 /// cast through the identical `embedding::vector(dim)` expression the HNSW
 /// index is built on, so the index serves the ordering when present.
+/// Validate that every element of a query vector is finite and that its L2
+/// norm is non-zero (cosine distance on a zero or `NaN` vector yields `NaN`).
+fn validate_query_embedding(query_embedding: &[f32]) -> Result<(), CatalogError> {
+    let mut non_zero = false;
+    for &v in query_embedding {
+        if !v.is_finite() {
+            return Err(CatalogError::invalid_parameter(
+                "query_embedding must contain only finite numbers",
+                Path::new(""),
+            ));
+        }
+        if v != 0.0 {
+            non_zero = true;
+        }
+    }
+    if !non_zero {
+        return Err(CatalogError::invalid_parameter(
+            "query_embedding must not be the zero vector",
+            Path::new(""),
+        ));
+    }
+    Ok(())
+}
+
 fn run_semantic_query(
     query_embedding: &[f32],
     bundle_id: Option<i64>,
@@ -383,33 +407,48 @@ fn run_semantic_query(
     policy: &EmbeddingPolicy,
     concept_types: Option<&[String]>,
 ) -> Result<Vec<SearchHit>, CatalogError> {
+    validate_query_embedding(query_embedding)?;
+    let Some(schema) = pgvector_schema()? else {
+        return Err(CatalogError::invalid_parameter(
+            "semantic search requires the pgvector extension, which is not installed",
+            Path::new(""),
+        ));
+    };
     let dim = policy.dim;
     let eligibility = contract_match_sql(4, 5, 6);
     let query = format!(
-        "SELECT c.bundle_id,
-                c.id,
-                c.path,
-                c.title,
-                c.type,
-                (1.0 - (e.embedding::vector({dim}) <=> $1::vector({dim})))::pg_catalog.float4,
+        "SELECT bundle_id,
+                id,
+                path,
+                title,
+                type,
+                (1.0 - dist)::pg_catalog.float4,
                 NULL::pg_catalog.text
-         FROM pgokf.concept_embedding e
-         JOIN pgokf.concepts c ON c.bundle_id = e.bundle_id AND c.id = e.concept_id
-         JOIN pgokf.bundles b ON b.id = c.bundle_id AND b.enabled AND b.retired_at IS NULL
-         JOIN pgokf.effective_freshness ef
-           ON ef.bundle_id = c.bundle_id AND ef.scope_kind = 'bundle' AND ef.state = 'fresh'
-         WHERE {eligibility}
-           AND NOT EXISTS (
-               SELECT 1 FROM pgokf.effective_freshness eo
-               WHERE eo.bundle_id = c.bundle_id
-                 AND eo.state <> 'fresh'
-                 AND ((eo.scope_kind = 'concept' AND eo.scope_key = c.id)
-                      OR (eo.scope_kind = 'path' AND eo.scope_key = c.path)))
-           AND ($2 IS NULL OR c.bundle_id = $2)
-           AND ($7 IS NULL OR c.type = ANY($7))
-         ORDER BY e.embedding::vector({dim}) <=> $1::vector({dim}),
-                  c.bundle_id, c.id
-         LIMIT $3"
+         FROM (
+             SELECT c.bundle_id,
+                    c.id,
+                    c.path,
+                    c.title,
+                    c.type,
+                    (e.embedding::{schema}.vector({dim}) OPERATOR({schema}.<=>) $1::{schema}.vector({dim})) AS dist
+             FROM pgokf.concept_embedding e
+             JOIN pgokf.concepts c ON c.bundle_id = e.bundle_id AND c.id = e.concept_id
+             JOIN pgokf.bundles b ON b.id = c.bundle_id AND b.enabled AND b.retired_at IS NULL
+             JOIN pgokf.effective_freshness ef
+               ON ef.bundle_id = c.bundle_id AND ef.scope_kind = 'bundle' AND ef.state = 'fresh'
+             WHERE {eligibility}
+               AND NOT EXISTS (
+                   SELECT 1 FROM pgokf.effective_freshness eo
+                   WHERE eo.bundle_id = c.bundle_id
+                     AND eo.state <> 'fresh'
+                     AND ((eo.scope_kind = 'concept' AND eo.scope_key = c.id)
+                          OR (eo.scope_kind = 'path' AND eo.scope_key = c.path)))
+               AND ($2 IS NULL OR c.bundle_id = $2)
+               AND ($7 IS NULL OR c.type = ANY($7))
+             ORDER BY dist, c.bundle_id, c.id
+             LIMIT $3
+         ) ranked
+         ORDER BY dist, bundle_id, id"
     );
     Spi::connect(|client| {
         let table = client
@@ -433,11 +472,11 @@ fn run_semantic_query(
 
 /// Whether a concept exists in the catalog (the FK target for an embedding row).
 fn concept_exists(bundle_id: i64, concept_id: &str) -> Result<bool, CatalogError> {
-    Spi::get_one_with_args::<bool>(
+    crate::catalog::spi_read::get_one_opt_with_args::<bool>(
         "SELECT EXISTS (SELECT 1 FROM pgokf.concepts WHERE bundle_id = $1 AND id = $2)",
         &[bundle_id.into(), concept_id.into()],
-    )
-    .map_err(spi_error("failed to look up concept for embedding"))?
+        "failed to look up concept for embedding",
+    )?
     .ok_or_else(|| CatalogError::internal("concept existence probe returned no row", Path::new("")))
 }
 
@@ -771,12 +810,16 @@ fn concept_search_hybrid_impl(
     search::validate_query(query)?;
     let limit = search::validate_limit_count(limit_count)?;
 
+    // Oversample each leg for RRF fusion so strong cross-leg candidates just
+    // past `limit` in one leg are not truncated before fusion.
+    let leg_limit = limit.saturating_mul(4).clamp(60, 500);
+
     // Lexical list through the configured search_backend (native or BM25),
     // type-constrained before its own truncation.
     let lexical_hits = search::run_ranked_search(
         query,
         bundle_id,
-        limit,
+        leg_limit,
         Filters::new(None, None, None, None, concept_types),
         None,
     )?;
@@ -791,8 +834,13 @@ fn concept_search_hybrid_impl(
         let policy = effective_embedding_policy()?;
         validate_embedding_length(query_embedding.len(), policy.dim)?;
         let concept_types = concept_types.filter(|types| !types.is_empty());
-        let semantic_hits =
-            run_semantic_query(query_embedding, bundle_id, limit, &policy, concept_types)?;
+        let semantic_hits = run_semantic_query(
+            query_embedding,
+            bundle_id,
+            leg_limit,
+            &policy,
+            concept_types,
+        )?;
         RankKeys::from_hits(&semantic_hits)
     } else {
         pgrx::warning!(
@@ -849,7 +897,8 @@ fn rebuild() -> Result<bool, CatalogError> {
     })?;
     Spi::run(&format!(
         "CREATE INDEX {HNSW_INDEX_NAME} ON pgokf.concept_embedding \
-         USING hnsw ((embedding::{schema}.vector({dim})) {schema}.vector_cosine_ops)"
+         USING hnsw ((embedding::{schema}.vector({dim})) {schema}.vector_cosine_ops) \
+         WHERE dim = {dim}"
     ))
     .map_err(|error| {
         CatalogError::internal(

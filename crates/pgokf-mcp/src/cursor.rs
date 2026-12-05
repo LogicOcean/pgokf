@@ -68,6 +68,22 @@ impl CursorCodec {
         Self { key }
     }
 
+    /// Derive a deterministic, opaque principal tag from a raw principal id
+    /// (such as a bearer token's SHA-256 digest) under this codec's secret key.
+    ///
+    /// Keeps raw token digests out of base64url cursor payloads while staying
+    /// identical across multi-replica servers sharing `OKF_MCP_CURSOR_KEY`.
+    #[must_use]
+    pub fn opaque_principal(&self, principal_id: &str) -> String {
+        let mut mac = self.mac();
+        mac.update(b"pgokf-mcp-principal:");
+        mac.update(principal_id.as_bytes());
+        let bytes = mac.finalize().into_bytes();
+        // 16 bytes (128 bits) of keyed HMAC output: collision-resistant and
+        // compact enough to keep cursor tokens well within MAX_CURSOR_BYTES.
+        URL_SAFE_NO_PAD.encode(&bytes[..16])
+    }
+
     /// Issue a token for a bounded scalar keyset.
     ///
     /// # Errors
@@ -228,6 +244,21 @@ mod tests {
             Err(CursorError::Invalid)
         );
         assert!(!token.contains('='));
+    }
+
+    #[test]
+    fn opaque_principal_hides_raw_digest_and_is_key_bound() {
+        let codec_a = CursorCodec::new([7; 32]);
+        let codec_b = CursorCodec::new([8; 32]);
+        let raw_digest = "a".repeat(64);
+        let tag_a = codec_a.opaque_principal(&raw_digest);
+        let tag_a2 = codec_a.opaque_principal(&raw_digest);
+        let tag_b = codec_b.opaque_principal(&raw_digest);
+
+        assert_eq!(tag_a, tag_a2);
+        assert_ne!(tag_a, tag_b);
+        assert_ne!(tag_a, raw_digest);
+        assert!(!tag_a.contains(&raw_digest[..16]));
     }
     #[test]
     fn every_scope_is_bound_and_generation_is_stale_only_after_authentication() {

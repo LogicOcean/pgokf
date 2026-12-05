@@ -75,10 +75,10 @@ fn refresh_command(bundle_id: i64) -> String {
 /// object - so it is safe to call before any SQL that would fail to resolve when
 /// `pg_cron` is absent.
 fn pg_cron_installed() -> Result<bool, CatalogError> {
-    Spi::get_one::<bool>(
+    crate::catalog::spi_read::get_one_opt::<bool>(
         "SELECT pg_catalog.count(*) > 0 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron'",
-    )
-    .map_err(spi_error("failed to check for the pg_cron extension"))?
+        "failed to check for the pg_cron extension",
+    )?
     .ok_or_else(|| CatalogError::internal("pg_cron probe returned no row", Path::new("")))
 }
 
@@ -137,6 +137,25 @@ fn schedule_refresh_impl(bundle_id: i64, schedule: &str) -> Result<String, Catal
     if !pg_cron_installed()? {
         return Err(missing_pg_cron_error());
     }
+    let source_type = crate::catalog::spi_read::get_one_opt_with_args::<String>(
+        "SELECT source_type FROM pgokf.bundles WHERE id = $1",
+        &[bundle_id.into()],
+        "failed to look up bundle source type",
+    )?
+    .ok_or_else(|| {
+        CatalogError::invalid_parameter(
+            format!("bundle {bundle_id} is not registered"),
+            Path::new(""),
+        )
+    })?;
+    if source_type == "content" {
+        return Err(CatalogError::invalid_parameter(
+            format!(
+                "bundle {bundle_id} is content-sourced and cannot be refreshed from disk by pg_cron"
+            ),
+            Path::new(""),
+        ));
+    }
 
     let name = job_name(bundle_id);
     let command = refresh_command(bundle_id);
@@ -184,11 +203,11 @@ fn unschedule_refresh_impl(bundle_id: i64) -> Result<bool, CatalogError> {
     let name = job_name(bundle_id);
     // Only unschedule a job that exists - cron.unschedule(name) raises if the job
     // is absent, so a no-op removal stays a clean `false` rather than an error.
-    let exists = Spi::get_one_with_args::<bool>(
+    let exists = crate::catalog::spi_read::get_one_opt_with_args::<bool>(
         "SELECT pg_catalog.count(*) > 0 FROM cron.job WHERE jobname = $1",
         &[name.as_str().into()],
-    )
-    .map_err(spi_error("failed to look up the pg_cron refresh job"))?
+        "failed to look up the pg_cron refresh job",
+    )?
     .unwrap_or(false);
     if !exists {
         return Ok(false);

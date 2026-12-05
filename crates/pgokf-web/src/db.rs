@@ -995,6 +995,24 @@ impl Db {
         })
     }
 
+    /// Lightweight connectivity check for unauthenticated liveness/readiness
+    /// probes (`GET /healthz`).
+    pub(crate) async fn ping(&self) -> Result<()> {
+        self.query_one("SELECT 1", &[]).await?;
+        Ok(())
+    }
+
+    /// Package roots of all Agent Skills stored in `bundle_id`, used to block
+    /// document uploads/edits/deletions from mutating skill packages.
+    pub(crate) async fn skill_package_roots(&self, bundle_id: i64) -> Result<Vec<String>> {
+        self.query_map(
+            "SELECT package_root FROM pgokf.skills WHERE bundle_id = $1",
+            &[&bundle_id],
+            |r| col(r, 0),
+        )
+        .await
+    }
+
     /// Take the lock every writer of this content bundle takes, on a
     /// connection held for as long as the change runs, and released with it.
     ///
@@ -1021,7 +1039,10 @@ impl Db {
             .context("bounding the wait for the bundle's other writers")?;
         held.client()
             .execute(
-                "SELECT pg_advisory_lock(hashtext('pgokf.content_bundle'), hashtext($1))",
+                "SELECT pg_advisory_lock(
+                     hashtext('pgokf.content_bundle:' || coalesce(nullif(current_setting('pgokf.tenant', true), ''), 'default')),
+                     hashtext($1)
+                 )",
                 &[&name],
             )
             .await
@@ -2395,7 +2416,10 @@ impl ContentLock {
             .held
             .client()
             .execute(
-                "SELECT pg_advisory_unlock(hashtext('pgokf.content_bundle'), hashtext($1))",
+                "SELECT pg_advisory_unlock(
+                     hashtext('pgokf.content_bundle:' || coalesce(nullif(current_setting('pgokf.tenant', true), ''), 'default')),
+                     hashtext($1)
+                 )",
                 &[&self.name],
             )
             .await;

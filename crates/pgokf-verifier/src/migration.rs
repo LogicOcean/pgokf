@@ -351,6 +351,7 @@ pub fn check_repository(root: &Path, version: &str) -> Result<(), String> {
     check_receipt(&read("pgokf--0.4.0-dev3--0.4.0.sql")?)?;
     check_receipt(&read("pgokf--0.4.0--0.5.0.sql")?)?;
     check_receipt(&read("pgokf--0.5.0--0.6.0.sql")?)?;
+    check_receipt(&read("pgokf--0.6.0--0.7.0.sql")?)?;
     if version.contains('-') {
         for (from, to) in development_chain(&names, version)? {
             let retired: &[&str] = if to == "0.4.0-dev2" {
@@ -546,6 +547,7 @@ mod graph_controls {
             "pgokf--0.4.0-dev3--0.4.0.sql",
             "pgokf--0.4.0--0.5.0.sql",
             "pgokf--0.5.0--0.6.0.sql",
+            "pgokf--0.6.0--0.7.0.sql",
         ] {
             let historical = target.join(past);
             let historical_original = std::fs::read_to_string(&historical).unwrap();

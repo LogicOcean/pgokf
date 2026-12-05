@@ -130,21 +130,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(cli.bind)
         .await
         .with_context(|| format!("binding {}", cli.bind))?;
-    eprintln!(
-        "pgokf-web: serving catalog {} (pgokf {version}, SQL {sql_version}) on http://{}{}; auth {}{}",
-        cli.title.as_deref().unwrap_or("(from connection)"),
-        cli.bind,
-        cli.tenant
-            .as_deref()
-            .map(|t| format!(" as tenant {t}"))
-            .unwrap_or_default(),
-        app.auth.mode().id(),
-        if cli.writer_url.is_some() {
-            ", human workflow on"
-        } else {
-            ", read-only"
-        }
-    );
+    log_startup_banner(&cli, &app, &version, &sql_version);
     let shutdown = pgokf_companion::daemon::shutdown_signal()?;
     // Connection info gives the auth seam the peer address, which is what
     // decides whether a proxy's identity headers are believed.
@@ -161,6 +147,31 @@ async fn main() -> Result<()> {
     .context("serving HTTP")?;
     eprintln!("pgokf-web: stopped");
     Ok(())
+}
+
+fn log_startup_banner(cli: &Cli, app: &App, version: &str, sql_version: &str) {
+    eprintln!(
+        "pgokf-web: serving catalog {} (pgokf {version}, SQL {sql_version}) on http://{}{}; auth {}{}",
+        cli.title.as_deref().unwrap_or("(from connection)"),
+        cli.bind,
+        cli.tenant
+            .as_deref()
+            .map(|t| format!(" as tenant {t}"))
+            .unwrap_or_default(),
+        app.auth.mode().id(),
+        if cli.writer_url.is_some() {
+            ", human workflow on"
+        } else {
+            ", read-only"
+        }
+    );
+    if app.auth.mode() == auth::Mode::None && !cli.bind.ip().is_loopback() {
+        eprintln!(
+            "pgokf-web: warning: --auth none on non-loopback bind {} leaves the catalog open \
+             without authentication; configure --auth oidc, users, or header for team deployments",
+            cli.bind
+        );
+    }
 }
 
 /// The registry producer's admin API client, for the Registry tab's
@@ -310,10 +321,21 @@ fn build_sessions(cli: &Cli, identity: Db, serving: bool) -> Result<Arc<Sessions
         }
         auth::random_bytes(32)?
     };
+    let cookie_secure = cli.cookie_secure
+        || cli
+            .oidc_redirect_url
+            .as_deref()
+            .is_some_and(|u| u.trim().starts_with("https://"));
+    if serving && cookie_secure && !cli.cookie_secure {
+        eprintln!(
+            "pgokf-web: enabling Secure session cookies automatically because --oidc-redirect-url \
+             uses https://"
+        );
+    }
     let sessions = Sessions::new(
         secret,
         cli.session_hours.saturating_mul(3_600),
-        cli.cookie_secure,
+        cookie_secure,
     )?;
     if serving {
         eprintln!(
@@ -471,8 +493,9 @@ async fn run_mcp_token_command(tokens: McpTokens, command: &McpTokenCommand) -> 
     match command {
         McpTokenCommand::Mint { name, role } => {
             let name = name.trim();
-            let role = McpRole::parse(role)
-                .with_context(|| format!("unknown role {role:?}; use reader or builder"))?;
+            let role = McpRole::parse(role).with_context(|| {
+                format!("unknown role {role:?}; use reader, builder, writer, or admin")
+            })?;
             match tokens.mint(name, role, "cli").await? {
                 Minted::Token { token, record } => {
                     println!("{token}");

@@ -1,0 +1,62 @@
+schema: spec-driven
+
+context: |
+  `pgokf` is a PostgreSQL extension (`crates/extension`, `pgrx` + Rust Edition 2024) and
+  companion suite (`pgokf-web`, `pgokf-mcp`, `pgokf-workspace`, `pgokf-embed`,
+  `pgokf-ingest`, `pgokf-confluence`, `pgokf-companion`, `pgokf-pgconn`).
+
+  Non-negotiable engineering constraints:
+  - Workspace enforces `#![forbid(unsafe_code)]` and `clippy::pedantic` (`-D warnings`).
+  - Extension SQL reads (`SELECT`) must use read-only `Spi::connect` (via `catalog::spi_read`),
+    never `Spi::get_one*` (which allocates XIDs and breaks hot standbys/parallel workers).
+  - Preserve tenant row-level security (`pgokf.tenant`) and non-disclosure (`22023 "no such ..."`)
+    across all catalog reads and writes.
+  - Keep the `pgokf` extension SQL DDL surface backward-compatible with `0.5.0` unless an
+    explicit new migration version is proposed and checked with `pgokf-verifier`.
+  - No Python files or Python shebangs in the repository (`pgokf-verifier source-guard`).
+  - Organization knowledge, shared specs, ADRs, and skills live in the team `pgokf` catalog
+    accessible over the `pgokf` MCP server.
+
+rules:
+  proposal:
+    - >-
+      Before proposing a new capability or API surface, query the `pgokf` MCP server
+      (`concept_search` across types `openspec-spec`, `adr`, `runbook`, `service`, and
+      `traverse_concepts` / `concept_neighbors`) to check existing org specs and dependencies.
+    - >-
+      Explicitly list affected crates, SQL API impact (none vs. migration), security/tenant
+      boundary impact, and what is out of scope.
+  specs:
+    - >-
+      Write testable `#### Scenario:` requirements covering both happy paths and fail-closed
+      security/error cases (tenant isolation, invalid input, timeouts, concurrency).
+    - >-
+      Reference related catalog concepts by canonical identity `(bundle_id:concept_id)` or
+      relative OpenSpec capability name when dependencies cross repositories.
+  design:
+    - >-
+      Document failure modes, lock ordering, transaction/savepoint boundaries, and Azure
+      Container Apps multi-replica behavior (stateless scaling, shared signing keys, `/healthz`).
+  tasks:
+    - >-
+      Include explicit verification tasks: `cargo test --locked`, `cargo clippy --workspace
+      --all-targets --no-default-features --features pg18 --locked -- -D warnings`,
+      `cargo deny check`, and `pgokf-verifier` (`positional-check`, `compose-check`,
+      `source-guard`, `workflow-check`).
+
+operations:
+  apply:
+    guidance:
+      - >-
+        Check workspace plugin freshness (`check_workspace_plugin_freshness` with
+        `okf-workspace.lock`) before relying on locally materialized org knowledge.
+      - >-
+        Update `source-review.json` only after reviewing every modified/added file.
+  archive:
+    guidance:
+      - >-
+        Run `openspec validate --all --strict` before archiving.
+      - >-
+        After merging archived specs to the default branch, sync `openspec/` into the team
+        `pgokf` catalog (`integrations/openspec/bin/pgokf-openspec-sync --apply`) so every
+        team agent sees the updated canonical specs over MCP.

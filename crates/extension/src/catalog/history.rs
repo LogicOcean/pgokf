@@ -184,9 +184,11 @@ fn spi_error(context: &str, error: &pgrx::spi::Error) -> CatalogError {
 /// `valid_from`/closing `valid_to`, so the closed interval abuts the new one
 /// exactly.
 fn capture_sync_instant() -> Result<TimestampWithTimeZone, CatalogError> {
-    Spi::get_one::<TimestampWithTimeZone>("SELECT pg_catalog.clock_timestamp()")
-        .map_err(|error| spi_error("failed to capture history sync instant", &error))?
-        .ok_or_else(|| CatalogError::internal("clock_timestamp() returned NULL", Path::new("")))
+    crate::catalog::spi_read::get_one_opt::<TimestampWithTimeZone>(
+        "SELECT pg_catalog.clock_timestamp()",
+        "failed to capture history sync instant",
+    )?
+    .ok_or_else(|| CatalogError::internal("clock_timestamp() returned NULL", Path::new("")))
 }
 
 /// Close the current open version of every concept named in `concept_ids`.

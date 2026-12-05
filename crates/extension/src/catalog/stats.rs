@@ -212,9 +212,12 @@ const HEALTH_QUERY: &str = "
 fn health_impl() -> Result<pgrx::JsonB, CatalogError> {
     security::authorize_current_user(security::Operation::Search, Path::new(""))?;
     let bm25_ready = bm25_ready()?;
-    Spi::get_one_with_args::<pgrx::JsonB>(HEALTH_QUERY, &[bm25_ready.into()])
-        .map_err(|error| spi_error("failed to read catalog health", &error))?
-        .ok_or_else(|| CatalogError::internal("health query returned no row", Path::new("")))
+    crate::catalog::spi_read::get_one_opt_with_args::<pgrx::JsonB>(
+        HEALTH_QUERY,
+        &[bm25_ready.into()],
+        "failed to read catalog health",
+    )?
+    .ok_or_else(|| CatalogError::internal("health query returned no row", Path::new("")))
 }
 
 /// Whether `search_backend = bm25` would serve rather than fall back: the

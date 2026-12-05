@@ -52,8 +52,8 @@ pub enum PendingOutcome {
 /// A database connection holding pgokf's native per-bundle lock for the run.
 /// Dropping it closes the session and releases the lock, including on failure.
 pub struct Catalog {
-    client: Client,
-    connection: JoinHandle<()>,
+    client: Option<Client>,
+    connection: Option<JoinHandle<()>>,
     fingerprint: String,
     tenant: String,
     bundle_name: String,
@@ -66,11 +66,31 @@ const IMPORT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Drop for Catalog {
     fn drop(&mut self) {
-        self.connection.abort();
+        self.client.take();
+        if let Some(handle) = self.connection.take() {
+            handle.abort();
+        }
     }
 }
 
 impl Catalog {
+    fn client(&self) -> &Client {
+        self.client.as_ref().expect("catalog connection is open")
+    }
+
+    fn client_mut(&mut self) -> &mut Client {
+        self.client.as_mut().expect("catalog connection is open")
+    }
+
+    /// Gracefully close the `PostgreSQL` session so the server receives a clean
+    /// Terminate message instead of logging an unexpected EOF on exit.
+    pub async fn close(mut self) {
+        self.client.take();
+        if let Some(handle) = self.connection.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
+    }
+
     /// Connect and acquire the same advisory lock used by pgokf content ingestion.
     ///
     /// # Errors
@@ -81,29 +101,56 @@ impl Catalog {
         tenant: &str,
         bundle_name: &str,
     ) -> Result<Self> {
+        Self::connect_optional_tenant(database_url, tls, Some(tenant), bundle_name).await
+    }
+
+    /// Connect and acquire the per-bundle advisory lock, honoring a
+    /// role-pinned `pgokf.tenant` GUC when `tenant` is `None`.
+    ///
+    /// # Errors
+    /// Rejects invalid credentials, overlapping imports, and unavailable databases.
+    pub async fn connect_optional_tenant(
+        database_url: &str,
+        tls: bool,
+        tenant: Option<&str>,
+        bundle_name: &str,
+    ) -> Result<Self> {
         let fingerprint = database_fingerprint(database_url)?;
         // tokio-postgres errors name options, never their values, so the
         // cause (refused TLS, failed authentication, unreachable host) is kept.
         let (client, connection) = pgokf_pgconn::connect(database_url, tls)
             .await
             .context("connecting to the pgokf catalog")?;
+        let mut session = pgokf_pgconn::Session::default()
+            .statement_timeout(IMPORT_STATEMENT_TIMEOUT)
+            .lock_timeout(IMPORT_LOCK_TIMEOUT);
+        if let Some(explicit) = tenant {
+            session = session.tenant(explicit);
+        }
+        session.apply(&client).await?;
+        let effective_tenant = if let Some(explicit) = tenant {
+            explicit.to_owned()
+        } else {
+            let row = client
+                .query_one(
+                    "SELECT COALESCE(NULLIF(current_setting('pgokf.tenant', true), ''), 'default')",
+                    &[],
+                )
+                .await
+                .context("reading effective session tenant")?;
+            row.get::<_, String>(0)
+        };
         let catalog = Self {
-            client,
-            connection,
+            client: Some(client),
+            connection: Some(connection),
             fingerprint,
-            tenant: tenant.into(),
+            tenant: effective_tenant,
             bundle_name: bundle_name.into(),
         };
-        pgokf_pgconn::Session::default()
-            .statement_timeout(IMPORT_STATEMENT_TIMEOUT)
-            .lock_timeout(IMPORT_LOCK_TIMEOUT)
-            .tenant(tenant)
-            .apply(&catalog.client)
-            .await?;
         // Match catalog::sync::advisory_lock_key, including its cross-tenant key.
         let key = bundle_lock_key(bundle_name);
         let locked: bool = catalog
-            .client
+            .client()
             .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&key])
             .await?
             .get(0);
@@ -118,6 +165,12 @@ impl Catalog {
     #[must_use]
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// Effective catalog tenant bound to this connection.
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
     }
 
     /// Decide a pending checkpoint left by an earlier run: did its import
@@ -144,7 +197,7 @@ impl Catalog {
         if let Some(previous) = previous {
             pending.check_previous(previous)?;
         }
-        let current = read_catalog(&self.client, &pending.bundle_name, &pending.tenant).await?;
+        let current = read_catalog(self.client(), &pending.bundle_name, &pending.tenant).await?;
         decide_pending(pending, previous, current.as_ref())
     }
 
@@ -195,14 +248,14 @@ impl Catalog {
             "submitted documents do not match complete snapshot"
         );
         let transaction = self
-            .client
+            .client_mut()
             .transaction()
             .await
             .context("beginning catalog transaction")?;
         let current = read_catalog(&transaction, &next.bundle_name, &next.tenant).await?;
         check_catalog(next, previous, current.as_ref())?;
-        let paths: Vec<_> = docs.iter().map(|doc| doc.path.clone()).collect();
-        let contents: Vec<_> = docs.iter().map(|doc| doc.bytes.clone()).collect();
+        let paths: Vec<&str> = docs.iter().map(|doc| doc.path.as_str()).collect();
+        let contents: Vec<&[u8]> = docs.iter().map(|doc| doc.bytes.as_slice()).collect();
         let binding = Binding {
             schema_version: 1,
             source: next.source.clone(),

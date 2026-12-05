@@ -7,10 +7,10 @@
 #                              (metadata, search index, and - in the small tier -
 #                              the stored source bytes; see
 #                              docs/deployment-topologies.md)
-#   roles-<UTC stamp>.sql      pg_dumpall --roles-only, because the pgokf role
+#   <db>-roles-<UTC stamp>.sql pg_dumpall --roles-only, because the pgokf role
 #                              hierarchy and login roles are cluster-wide and
 #                              are NOT captured by a database-scoped pg_dump
-#   <file>.sha256              checksum of each artifact
+#   <db>-<UTC stamp>.sha256    checksum of each artifact
 #
 # The archive is verified with `pg_restore --list` before it is published
 # (written under a .partial name first, so a crashed run never leaves a
@@ -24,8 +24,8 @@
 # fails outright (never a silently smaller dump).
 #
 # Restore (see docs/operations.md#backup-and-restore):
-#   psql -f roles-<stamp>.sql            # roles first (cluster-wide)
-#   pg_restore --dbname=<db> <db>-<stamp>.dump
+#   psql -f <db>-roles-<stamp>.sql       # roles first (cluster-wide)
+#   pgokf-restore <db>-<stamp>.dump
 set -euo pipefail
 # Artifacts contain the whole catalog and every role's password hash: private
 # to the (root) user that runs the tool, whatever the target directory allows.
@@ -47,7 +47,7 @@ mkdir -p "${backup_dir}"
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 dump="${backup_dir}/${database}-${stamp}.dump"
-roles="${backup_dir}/roles-${stamp}.sql"
+roles="${backup_dir}/${database}-roles-${stamp}.sql"
 
 # Never leave a partial artifact behind under its final name.
 cleanup_partials() { rm -f "${dump}.partial" "${roles}.partial"; }
@@ -75,7 +75,7 @@ if [ "${retention_days}" -gt 0 ]; then
   name_glob="$(printf '%s' "${database}" | sed 's/[][*?\\]/\\&/g')"
   stamp='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z'
   pruned="$(find "${backup_dir}" -maxdepth 1 -type f \
-    \( -name "${name_glob}-${stamp}.dump" -o -name "roles-${stamp}.sql" -o -name "${name_glob}-${stamp}.sha256" \) \
+    \( -name "${name_glob}-${stamp}.dump" -o -name "${name_glob}-roles-${stamp}.sql" -o -name "${name_glob}-${stamp}.sha256" \) \
     -mmin +"$((retention_days * 24 * 60))" -print -delete | wc -l)"
   log "pruned ${pruned} artifact(s) older than ${retention_days} day(s)"
 fi

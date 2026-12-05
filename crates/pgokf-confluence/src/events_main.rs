@@ -17,6 +17,7 @@
 // readability, so the pedantic doc-markdown lint is relaxed here.
 #![allow(clippy::doc_markdown)]
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -49,17 +50,32 @@ struct Cli {
         default_value = "127.0.0.1:8090"
     )]
     listen: SocketAddr,
+    /// Forge environment type accepted by this receiver (`PRODUCTION`,
+    /// `STAGING`, or `DEVELOPMENT`). Defaults to `PRODUCTION` so dev/staging
+    /// installs cannot send events to a production receiver.
+    #[arg(long, env = "FORGE_ENVIRONMENT", default_value = "PRODUCTION")]
+    forge_environment: String,
+    /// Comma-separated allowlist of Confluence space IDs. Events from other
+    /// spaces are dropped with `204 No Content` before logging.
+    #[arg(long, env = "CONFLUENCE_ALLOWED_SPACE_IDS", value_delimiter = ',')]
+    allowed_space_ids: Vec<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let trust = Trust::new(&cli.forge_app_id, &cli.cloud_id)?;
+    let trust =
+        Trust::new(&cli.forge_app_id, &cli.cloud_id)?.with_environment(&cli.forge_environment)?;
     let verifier = FitVerifier::new(trust, ForgeKeys::new(FORGE_JWKS_URL)?);
-    let receiver = Arc::new(Receiver::new(
-        verifier,
-        JsonLinesSink::new(std::io::stdout()),
-    ));
+    let spaces: HashSet<String> = cli
+        .allowed_space_ids
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let receiver = Arc::new(
+        Receiver::new(verifier, JsonLinesSink::new(std::io::stdout())).with_allowed_spaces(spaces),
+    );
     let listener = tokio::net::TcpListener::bind(cli.listen)
         .await
         .with_context(|| format!("binding {}", cli.listen))?;

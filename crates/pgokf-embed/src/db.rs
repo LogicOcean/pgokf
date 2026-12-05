@@ -52,6 +52,9 @@ impl PendingConcept {
         }
 
         let joined = sections.join("\n\n");
+        if joined.trim().is_empty() {
+            return self.concept_id.clone();
+        }
         if joined.chars().count() <= max_chars {
             joined
         } else {
@@ -114,28 +117,35 @@ pub async fn embedding_policy(client: &Client) -> Result<EmbeddingPolicy> {
     })
 }
 
-/// Fetch every concept whose embedding is missing or stale, optionally scoped
-/// to a single bundle.
+/// Maximum concepts fetched per database keyset page so large catalogs never
+/// load hundreds of thousands of document bodies into RAM at once.
+pub const PENDING_PAGE_LIMIT: i64 = 500;
+
+/// Fetch one keyset page of active concepts whose embedding is missing or stale,
+/// optionally scoped to a single bundle and resuming strictly after
+/// `after = (bundle_id, concept_id)`.
 ///
-/// A stored row is stale when it cannot satisfy the semantic eligibility
-/// predicate: no provenance at all (a legacy row: NULL `source_file_hash`,
-/// `model`, or `contract`), a source hash behind the concept's current
-/// `file_hash`, a dimension behind `policy.dim`, or a model/contract that a
-/// pinned policy no longer matches. Ordered deterministically so runs and
-/// logs are reproducible.
+/// Only active bundles (`b.enabled AND b.retired_at IS NULL`) are polled so
+/// disabled or retired bundles do not burn embedding API quota.
 ///
 /// # Errors
 ///
 /// Returns an error if the query fails.
-pub async fn pending_concepts(
+pub async fn pending_concepts_page(
     client: &Client,
     bundle_id: Option<i64>,
     policy: &EmbeddingPolicy,
+    after: Option<(i64, &str)>,
+    limit: i64,
 ) -> Result<Vec<PendingConcept>> {
+    let after_bundle = after.map(|(b, _)| b);
+    let after_concept = after.map(|(_, c)| c);
     let rows = client
         .query(
             "SELECT c.bundle_id, c.id, c.title, c.description, c.body_text, c.file_hash
              FROM pgokf.concepts c
+             JOIN pgokf.bundles b
+                 ON b.id = c.bundle_id AND b.enabled AND b.retired_at IS NULL
              LEFT JOIN pgokf.concept_embedding e
                  ON e.bundle_id = c.bundle_id AND e.concept_id = c.id
              WHERE (e.concept_id IS NULL
@@ -147,8 +157,19 @@ pub async fn pending_concepts(
                     OR ($3 <> '' AND e.model IS DISTINCT FROM $3)
                     OR ($4 <> '' AND e.contract IS DISTINCT FROM $4))
                AND ($1::bigint IS NULL OR c.bundle_id = $1)
-             ORDER BY c.bundle_id, c.id",
-            &[&bundle_id, &policy.dim, &policy.model, &policy.contract],
+               AND ($5::bigint IS NULL
+                    OR (c.bundle_id, c.id) > ($5::bigint, $6::text))
+             ORDER BY c.bundle_id, c.id
+             LIMIT $7",
+            &[
+                &bundle_id,
+                &policy.dim,
+                &policy.model,
+                &policy.contract,
+                &after_bundle,
+                &after_concept,
+                &limit,
+            ],
         )
         .await
         .context("failed to list concepts needing an embedding")?;
@@ -190,7 +211,7 @@ pub async fn store_embedding(
     model: &str,
     contract: &str,
 ) -> Result<bool> {
-    let row = client
+    let result = client
         .query_one(
             "SELECT pgokf.set_concept_embedding_cas($1, $2, $3, $4, $5, $6, $7) AS stored",
             &[
@@ -203,14 +224,27 @@ pub async fn store_embedding(
                 &contract,
             ],
         )
-        .await
-        .with_context(|| {
-            format!(
-                "failed to store embedding for concept '{}'",
-                concept.concept_id
-            )
-        })?;
-    Ok(row.get("stored"))
+        .await;
+    match result {
+        Ok(row) => Ok(row.get("stored")),
+        Err(error) => {
+            // If a concurrent sync removed the concept while inference ran,
+            // treat the 22023 "no such ..." response as a retryable skip so
+            // already-computed vectors in the rest of the batch are not lost.
+            if let Some(db_err) = error.as_db_error()
+                && db_err.code().code() == "22023"
+                && db_err.message().starts_with("no such ")
+            {
+                return Ok(false);
+            }
+            Err(error).with_context(|| {
+                format!(
+                    "failed to store embedding for concept '{}'",
+                    concept.concept_id
+                )
+            })
+        }
+    }
 }
 
 #[cfg(test)]

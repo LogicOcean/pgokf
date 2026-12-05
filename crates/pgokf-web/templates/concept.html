@@ -46,6 +46,7 @@
       <span class="muted">{{ c.verifications.len() }} verification event{{ c.verifications.len()|pluralize }} on record{% if let Some(p) = c.provenance %}{% if let Some(by) = p.generated_by %}; produced by <code>{{ by }}</code>{% endif %}{% endif %}.</span>
     </div>
     <form method="post" action="/review/{{ c.bundle_id }}/{{ c.concept_id|urlencode_path }}" class="review-form">
+      <input type="hidden" name="expected_hash" value="{{ c.file_hash }}">
       <div class="options">
         <label class="option"><input type="radio" name="decision" value="approve" checked><span><strong>Approve</strong><span class="muted">Records a <code>verified</code> event under your name; the document becomes <em>human-reviewed</em>, and a draft becomes active.</span></span></label>
         <label class="option"><input type="radio" name="decision" value="send-back"><span><strong>Send back</strong><span class="muted">Marks the document a draft and keeps your note with it, for the author to act on.</span></span></label>

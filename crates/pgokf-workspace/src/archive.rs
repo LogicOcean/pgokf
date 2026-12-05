@@ -129,9 +129,14 @@ pub fn write_to_dir(plugin: &Plugin, dir: &Path, overwrite: bool) -> Result<Vec<
 const STAGING_PREFIX: &str = ".okf-tmp-";
 
 /// Where a file is written before it takes its name: beside the
-/// destination, so the rename is on one filesystem.
+/// destination, so the rename is on one filesystem, with a per-process
+/// unique suffix so concurrent writers or leftover files never collide.
 fn staging_path(target: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = std::ffi::OsString::from(STAGING_PREFIX);
+    name.push(format!("{}-{seq}-", std::process::id()));
     name.push(target.file_name().unwrap_or_default());
     target.with_file_name(name)
 }
@@ -139,9 +144,7 @@ fn staging_path(target: &Path) -> PathBuf {
 /// Write one staged file. `create_new` throughout: the staging name is
 /// this process's to make, so anything already there - including a symbolic
 /// link an attacker planted between the passes - is refused rather than
-/// written through. That is what closes the window the old `overwrite`
-/// path left open, where the open followed a link to anywhere the process
-/// could reach.
+/// written through. Removes the temp file if writing or chmod fails.
 fn write_one(target: &Path, bytes: &[u8], executable: bool) -> Result<()> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
@@ -152,17 +155,26 @@ fn write_one(target: &Path, bytes: &[u8], executable: bool) -> Result<()> {
     let mut handle = options
         .open(target)
         .with_context(|| format!("opening {}", target.display()))?;
-    handle
-        .write_all(bytes)
-        .with_context(|| format!("writing {}", target.display()))?;
-    #[cfg(unix)]
-    if executable {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("marking {} executable", target.display()))?;
+    let write_res = (|| -> Result<()> {
+        handle
+            .write_all(bytes)
+            .with_context(|| format!("writing {}", target.display()))?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt as _;
+            handle
+                .set_permissions(std::fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("marking {} executable", target.display()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(handle);
+        let _ = std::fs::remove_file(target);
+        return Err(err);
     }
-    #[cfg(not(unix))]
-    let _ = executable;
     Ok(())
 }
 

@@ -96,6 +96,13 @@ pub enum Error {
         #[source]
         source: std::str::Utf8Error,
     },
+    /// The concept source contains a NUL (`\0`) byte, which `PostgreSQL` text
+    /// values cannot store.
+    #[error("{path}: concept source contains a NUL byte")]
+    NullByte {
+        /// Normalized bundle-relative path of the offending file.
+        path: String,
+    },
     /// The supplied concept path is empty.
     #[error("concept path is empty")]
     EmptyPath,
@@ -137,7 +144,7 @@ impl Error {
     pub fn category(&self) -> ErrorCategory {
         match self {
             Self::FileTooLarge { .. } | Self::FrontmatterTooLarge { .. } => ErrorCategory::Limit,
-            Self::InvalidUtf8 { .. } => ErrorCategory::Encoding,
+            Self::InvalidUtf8 { .. } | Self::NullByte { .. } => ErrorCategory::Encoding,
             Self::MissingFrontmatter { .. }
             | Self::UnterminatedFrontmatter { .. }
             | Self::InvalidFrontmatter { .. }
@@ -169,6 +176,7 @@ impl Error {
             | Self::InvalidMetadata { path, .. }
             | Self::InvalidSkillManifest { path, .. }
             | Self::InvalidUtf8 { path, .. }
+            | Self::NullByte { path }
             | Self::AbsolutePath { path }
             | Self::PathTraversal { path }
             | Self::UnsupportedExtension { path }

@@ -774,7 +774,10 @@ impl OidcAuth {
         let Some(secret) = &self.config.client_secret else {
             return;
         };
-        let url = format!("{api}/applications/{}/token", self.config.client_id);
+        let url = format!(
+            "{api}/applications/{}/token",
+            percent_encode(&self.config.client_id)
+        );
         let outcome = self
             .http
             .delete(&url)
@@ -969,23 +972,28 @@ impl OidcAuth {
     }
 }
 
-/// Read a response body, refusing one that is implausibly large for
-/// provider metadata.
-async fn bounded_text(response: reqwest::Response) -> Result<String> {
+/// Read a response body incrementally, refusing one that exceeds
+/// `MAX_METADATA_BYTES` even when served with chunked transfer encoding and no
+/// `Content-Length` header.
+async fn bounded_text(mut response: reqwest::Response) -> Result<String> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_METADATA_BYTES as u64)
     {
         bail!("the provider's answer is too large to be metadata");
     }
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .context("the provider's answer could not be read")?;
-    if bytes.len() > MAX_METADATA_BYTES {
-        bail!("the provider's answer is too large to be metadata");
+        .context("the provider's answer could not be read")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_METADATA_BYTES {
+            bail!("the provider's answer is too large to be metadata");
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes.to_vec()).context("the provider's answer is not UTF-8")
+    String::from_utf8(bytes).context("the provider's answer is not UTF-8")
 }
 
 /// The `error` of an `OAuth` error response, which is a fixed code and so
@@ -1033,18 +1041,56 @@ fn scopes(kind: ProviderKind, configured: &str) -> String {
 
 /// A URL this site will talk to or send a browser to: HTTPS, or plain HTTP
 /// only on the loopback interface, where there is no network to listen on.
+/// Rejects embedded credentials, whitespace/control chars, and cloud metadata /
+/// link-local IP literals (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`).
 fn check_url(url: &str, what: &str) -> Result<()> {
     let url = url.trim();
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("{what} contains invalid characters");
+    }
     if let Some(rest) = url.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() {
             bail!("{what} has no host");
+        }
+        if authority.contains('@') {
+            bail!("{what} must not embed credentials");
+        }
+        let host = extract_host(authority);
+        if is_blocked_metadata_host(host) {
+            bail!("{what} points at a restricted link-local or metadata address");
         }
         return Ok(());
     }
-    if url.strip_prefix("http://").is_some_and(is_loopback_host) {
-        Ok(())
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            bail!("{what} must not embed credentials");
+        }
+        if is_loopback_host(rest) {
+            return Ok(());
+        }
+    }
+    bail!("{what} must be an https:// URL (http:// only on localhost, for a test provider)")
+}
+
+fn extract_host(authority: &str) -> &str {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
     } else {
-        bail!("{what} must be an https:// URL (http:// only on localhost, for a test provider)")
+        authority.split(':').next().unwrap_or_default()
+    }
+}
+
+fn is_blocked_metadata_host(host: &str) -> bool {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_link_local() || ip.is_unspecified(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_unspecified()
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || ip.to_string().eq_ignore_ascii_case("fd00:ec2::254")
+        }
+        Err(_) => host.eq_ignore_ascii_case("metadata.google.internal"),
     }
 }
 

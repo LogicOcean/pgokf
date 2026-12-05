@@ -50,8 +50,8 @@ attach to it.
   native to the daemon's architecture; see [packaging/docker/README.md](https://github.com/LogicOcean/pgokf/blob/main/packaging/docker/README.md)):
 
   ```bash
-  docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=18 -t pgokf:0.7.0-pg18 .
-  docker build -f packaging/docker/Dockerfile.companions -t pgokf-companions:0.7.0 .
+  docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=18 -t pgokf:0.8.0-pg18 .
+  docker build -f packaging/docker/Dockerfile.companions -t pgokf-companions:0.8.0 .
   ```
 
 - An OpenAI-compatible embeddings endpoint if you want semantic / hybrid
@@ -353,11 +353,13 @@ The endpoint is `POST http://127.0.0.1:8081/mcp`; move it with
 }
 ```
 
-Two roles: `reader` searches and reads the catalog; `builder` may also build
-workspace plugins. Both are read-only against the database - the service
-connects as the reader role. `tools/list` shows only the tools the token's
-role may call. The server hashes the token a request presents and asks the
-catalog whose digest that is (`pgokf.mcp_token_bearer`, the one thing a
+Four roles form a ladder: `reader` searches and reads the catalog; `builder` may also build
+workspace plugins; `writer` may also list bundles and put/delete documents in content bundles;
+and `admin` may also create content bundles, refresh filesystem bundles, and change bundle state.
+`reader` and `builder` are read-only against the database (`OKF_PG_URL`); `writer` and `admin`
+additionally require the MCP service to be started with `OKF_PG_WRITER_URL`. `tools/list` shows
+only the tools the token's role and server connections allow. The server hashes the token a request
+presents and asks the catalog whose digest that is (`pgokf.mcp_token_bearer`, the one thing a
 reader may ask about tokens), so revoking a token on the Admin page (or with
 `pgokf-web mcp-token revoke --name fleet`) takes effect with the next request,
 with no restart; `pgokf-web mcp-token list` shows what exists. `GET /healthz`

@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# pgokf-openspec-check -- CI / pre-PR gate combining:
+#   1. `openspec validate --all --strict` on the repository's OpenSpec specs/changes
+#   2. `check_workspace_plugin_freshness` against a shared `pgokf-mcp --http`
+#      endpoint when an `okf-workspace.lock` file is present.
+#
+# Dependencies: bash, curl, jq (and `openspec` when validating OpenSpec files).
+set -euo pipefail
+
+openspec_dir="openspec"
+lock_file="okf-workspace.lock"
+mcp_url="${PGOKF_MCP_URL:-}"
+mcp_token="${PGOKF_MCP_TOKEN:-}"
+require_lock=0
+allow_unknown=0
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: pgokf-openspec-check [options]
+  --openspec-dir <dir>   OpenSpec root directory (default: openspec)
+  --lock-file <path>     Path to okf-workspace.lock (default: okf-workspace.lock)
+  --mcp-url <url>        pgokf-mcp HTTP endpoint (or PGOKF_MCP_URL)
+  --require-lock         Fail if --lock-file does not exist
+  --allow-unknown        Treat `unknown` freshness status as non-fatal
+EOF
+  exit 2
+}
+
+die() { printf 'pgokf-openspec-check: error: %s\n' "$*" >&2; exit 1; }
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --openspec-dir) openspec_dir="${2:-}"; shift 2 ;;
+    --lock-file) lock_file="${2:-}"; shift 2 ;;
+    --mcp-url) mcp_url="${2:-}"; shift 2 ;;
+    --require-lock) require_lock=1; shift ;;
+    --allow-unknown) allow_unknown=1; shift ;;
+    -h|--help) usage ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+# 1. Validate OpenSpec artifacts if present.
+if [ -d "${openspec_dir}" ]; then
+  need_cmd openspec
+  project_root="$(cd "${openspec_dir}/.." && pwd)"
+  printf 'pgokf-openspec-check: validating OpenSpec under %s\n' "${openspec_dir}" >&2
+  (cd "${project_root}" && openspec validate --all --strict)
+fi
+
+# 2. Verify okf-workspace.lock freshness against the shared pgokf-mcp endpoint.
+if [ ! -f "${lock_file}" ]; then
+  if [ "${require_lock}" -eq 1 ]; then
+    die "required lockfile not found: ${lock_file}"
+  fi
+  printf 'pgokf-openspec-check: no %s present; skipping workspace freshness check\n' "${lock_file}" >&2
+  exit 0
+fi
+
+need_cmd curl
+need_cmd jq
+[ -n "${mcp_url}" ] || die "PGOKF_MCP_URL (or --mcp-url) is required to check ${lock_file}"
+[ -n "${mcp_token}" ] || die "PGOKF_MCP_TOKEN is required to authenticate to ${mcp_url}"
+
+payload="$(jq -cn --rawfile lock "${lock_file}" '{
+  jsonrpc: "2.0",
+  id: 1,
+  method: "tools/call",
+  params: {
+    name: "check_workspace_plugin_freshness",
+    arguments: { lock: $lock }
+  }
+}')"
+
+# Pass the Authorization header via curl stdin config (`-K -`) so the bearer
+# token never appears in process arguments.
+response="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\nheader = "Accept: application/json"\n' "${mcp_token}" \
+  | curl -fsS --max-time 30 -K - -X POST --data "${payload}" "${mcp_url}")"
+
+if jq -e '.error != null' >/dev/null <<<"${response}"; then
+  msg="$(jq -r '.error.message // "MCP error"' <<<"${response}")"
+  die "MCP protocol error: ${msg}"
+fi
+
+if jq -e '.result.isError == true' >/dev/null <<<"${response}"; then
+  msg="$(jq -r '.result.content[0].text // "tool error"' <<<"${response}")"
+  die "check_workspace_plugin_freshness failed: ${msg}"
+fi
+
+check_json="$(jq -c '.result.structuredContent.value // .result.structuredContent // (.result.content[0].text | fromjson)' <<<"${response}")"
+status="$(jq -r '.status // "unknown"' <<<"${check_json}")"
+printf '%s\n' "${check_json}" | jq .
+
+case "${status}" in
+  current)
+    printf 'pgokf-openspec-check: workspace plugin is current\n' >&2
+    exit 0
+    ;;
+  unknown)
+    if [ "${allow_unknown}" -eq 1 ]; then
+      printf 'pgokf-openspec-check: workspace plugin status is unknown (allowed)\n' >&2
+      exit 0
+    fi
+    die "workspace plugin freshness is unknown; inspect reasons above"
+    ;;
+  stale|retired)
+    die "workspace plugin is ${status}; rebuild with build_workspace_plugin to re-sync with pgokf"
+    ;;
+  *)
+    die "unexpected freshness status: ${status}"
+    ;;
+esac

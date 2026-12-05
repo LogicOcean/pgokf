@@ -23,8 +23,6 @@
 
 use std::path::Path;
 
-use pgrx::Spi;
-
 use crate::errors::CatalogError;
 use crate::security;
 
@@ -100,16 +98,13 @@ const STATUS_DOCUMENT_QUERY: &str = "
 
 fn search_index_status_impl() -> Result<pgrx::JsonB, CatalogError> {
     security::authorize_current_user(security::Operation::Search, Path::new(""))?;
-    Spi::get_one::<pgrx::JsonB>(STATUS_DOCUMENT_QUERY)
-        .map_err(|error| {
-            CatalogError::internal(
-                format!("failed to read search index status: {error}"),
-                Path::new(""),
-            )
-        })?
-        .ok_or_else(|| {
-            CatalogError::internal("search index status query returned no row", Path::new(""))
-        })
+    crate::catalog::spi_read::get_one_opt::<pgrx::JsonB>(
+        STATUS_DOCUMENT_QUERY,
+        "failed to read search index status",
+    )?
+    .ok_or_else(|| {
+        CatalogError::internal("search index status query returned no row", Path::new(""))
+    })
 }
 
 /// SQL-facing search-index status entry point, installed into the `pgokf`

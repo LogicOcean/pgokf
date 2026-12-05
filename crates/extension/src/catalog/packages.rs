@@ -621,7 +621,7 @@ pub fn stage_reference(
     store_source: bool,
 ) -> StagedConcept {
     let (media_type, format) = media_type_for(context.package_path, &bytes);
-    let text_body = if format == "binary" || format == "image" {
+    let text_body = if format == "binary" || format == "image" || format == "pdf" {
         None
     } else {
         std::str::from_utf8(&bytes)
@@ -1503,11 +1503,12 @@ fn skill_resources(bundle_id: i64, skill_id: &str) -> Result<pgrx::JsonB, Catalo
         tenant_filter("s"),
         tenant_filter("d")
     );
-    Spi::get_one_with_args::<pgrx::JsonB>(&query, &[bundle_id.into(), skill_id.into()])
-        .map_err(|error| spi_error("failed to list skill resources", &error))?
-        .ok_or_else(|| {
-            CatalogError::internal("skill resources aggregate returned NULL", Path::new(""))
-        })
+    crate::catalog::spi_read::get_one_opt_with_args::<pgrx::JsonB>(
+        &query,
+        &[bundle_id.into(), skill_id.into()],
+        "failed to list skill resources",
+    )?
+    .ok_or_else(|| CatalogError::internal("skill resources aggregate returned NULL", Path::new("")))
 }
 
 /// A `pgokf.script_result` row as read from the catalog.

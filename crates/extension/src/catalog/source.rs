@@ -202,7 +202,7 @@ pub fn project(bundle_id: i64, staged: &[StagedConcept]) -> Result<(), CatalogEr
 /// tenant's concepts through the "no source stored" vs "no such concept"
 /// distinction.
 fn concept_exists(bundle_id: i64, concept_id: &str) -> Result<bool, CatalogError> {
-    Spi::get_one_with_args::<bool>(
+    crate::catalog::spi_read::get_one_opt_with_args::<bool>(
         "SELECT EXISTS (SELECT 1 FROM pgokf.concepts
          WHERE bundle_id = $1 AND id = $2
            AND (((pg_catalog.current_setting('pgokf.tenant', true) IS NULL
@@ -210,8 +210,8 @@ fn concept_exists(bundle_id: i64, concept_id: &str) -> Result<bool, CatalogError
                  AND NOT (SELECT pgokf.tenant_required()))
              OR tenant_id = pg_catalog.current_setting('pgokf.tenant', true)))",
         &[bundle_id.into(), concept_id.into()],
+        "failed to look up concept",
     )
-    .map_err(|error| spi_error("failed to look up concept", &error))
     .map(|exists| exists.unwrap_or(false))
 }
 
@@ -398,6 +398,19 @@ fn reconstruct_file(dir: &Path, row: &SourceRow) -> Result<u64, CatalogError> {
 
     let target = dir.join(&row.path);
     if let Some(parent) = target.parent() {
+        let root = [dir.to_path_buf()];
+        // Check the deepest existing ancestor BEFORE calling `create_dir_all`,
+        // so a pre-existing directory symlink under `dir` cannot be followed to
+        // create directories outside the validated destination root.
+        let mut probe = parent;
+        while !probe.exists() {
+            let Some(next) = probe.parent() else {
+                break;
+            };
+            probe = next;
+        }
+        crate::security::canonicalize_contained_path(probe, &root, Path::new(&row.path))?;
+
         std::fs::create_dir_all(parent).map_err(|error| {
             CatalogError::internal(
                 format!(
@@ -407,13 +420,8 @@ fn reconstruct_file(dir: &Path, row: &SourceRow) -> Result<u64, CatalogError> {
                 Path::new(&row.path),
             )
         })?;
-        // `create_dir_all` follows a pre-existing directory symlink on any
-        // intermediate component, and the `O_NOFOLLOW` open below only guards
-        // the final path component - so a planted symlink at e.g. `dir/nested`
-        // could otherwise redirect the write outside the validated destination.
         // Re-resolve the materialized parent with symlink-escape-safe
         // containment against `dir` and refuse if it escapes.
-        let root = [dir.to_path_buf()];
         crate::security::canonicalize_contained_path(parent, &root, Path::new(&row.path))?;
     }
 
@@ -430,11 +438,11 @@ fn reconstruct_file(dir: &Path, row: &SourceRow) -> Result<u64, CatalogError> {
 
 /// Confirm a bundle is registered before any file is written.
 fn ensure_bundle_exists(bundle_id: i64) -> Result<(), CatalogError> {
-    let exists = Spi::get_one_with_args::<bool>(
+    let exists = crate::catalog::spi_read::get_one_opt_with_args::<bool>(
         "SELECT EXISTS (SELECT 1 FROM pgokf.bundles WHERE id = $1)",
         &[bundle_id.into()],
-    )
-    .map_err(|error| spi_error("failed to look up bundle", &error))?
+        "failed to look up bundle",
+    )?
     .unwrap_or(false);
     if exists {
         Ok(())

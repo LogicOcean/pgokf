@@ -37,7 +37,7 @@ mod report;
 pub use config::SyncConfig;
 pub use discover::{FileMetadata, Snapshot, discover};
 pub use error::SyncError;
-pub use hash::{hash_bytes, hash_file};
+pub use hash::{hash_bytes, hash_file, hash_file_bounded};
 pub use package::{FileClass, PackageIndex, RESOURCE_DIRECTORIES, SKILL_MANIFEST};
 pub use plan::{SyncPlan, UpdatedFile, build_plan, plan};
 pub use report::SyncReport;

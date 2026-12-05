@@ -14,8 +14,8 @@
 class Pgokf < Formula
   desc "Materialized PostgreSQL catalog for Open Knowledge Format bundles"
   homepage "https://github.com/LogicOcean/pgokf"
-  # RELEASE STATE: pre-tag 0.7.0. Keep consuming the authenticated immutable
-  # v0.6.0 tag archive; advance to 0.7.0 only after its immutable tag archive is
+  # RELEASE STATE: pre-tag 0.8.0. Keep consuming the authenticated immutable
+  # v0.6.0 tag archive; advance to 0.8.0 only after its immutable tag archive is
   # authenticated. The published 0.2.0 tuple remains the last verified rollback
   # target.
   # v0.3.0 is an immutable, unpublished failed candidate; never consume it.

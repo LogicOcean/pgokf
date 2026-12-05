@@ -1,0 +1,47 @@
+# Drop-in OpenSpec configuration wired to a shared team `pgokf-mcp` server.
+# Copy to `openspec/config.yaml` in any team repository and customize `context`.
+schema: spec-driven
+
+context: |
+  Replace this block with repository-specific constraints (runtime, language,
+  compliance, and architectural boundaries that agents cannot infer from code).
+
+  Shared organization knowledge (cross-repo OpenSpec specs, ADRs, runbooks,
+  Confluence exports, and team skills) is indexed in `pgokf` and queried live
+  through the `pgokf` MCP server.
+
+rules:
+  proposal:
+    - >-
+      Query `pgokf` (`concept_search` with types `openspec-spec`, `adr`,
+      `service`, `runbook`) and walk dependencies (`traverse_concepts` or
+      `concept_neighbors`) before proposing new capabilities so existing
+      contracts are reused rather than duplicated.
+    - >-
+      State what is out of scope and cite affected cross-repo catalog concepts
+      by `(bundle_id:concept_id)`.
+  specs:
+    - >-
+      Include concrete `#### Scenario:` checks for both normal flows and
+      fail-closed error/security cases.
+  design:
+    - >-
+      Document failure modes, backwards compatibility, and deployment/scaling
+      implications.
+  tasks:
+    - >-
+      Break work into verifiable steps with explicit test and validation
+      commands.
+
+operations:
+  apply:
+    guidance:
+      - >-
+        If the repository commits `okf-workspace.lock`, run
+        `check_workspace_plugin_freshness` via `pgokf` MCP before relying on
+        local knowledge files and rebuild if stale.
+  archive:
+    guidance:
+      - >-
+        Run `openspec validate --all --strict` before archiving; merge to the
+        default branch so CI syncs the updated canonical specs into `pgokf`.

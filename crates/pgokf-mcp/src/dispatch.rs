@@ -130,17 +130,31 @@ pub(crate) async fn handle(
         | "skills/list"
         | "skills/get" => {
             let principal = caller.principal();
+            let target = request
+                .params
+                .get("uri")
+                .and_then(Value::as_str)
+                .map_or_else(
+                    || request.method.clone(),
+                    |uri| format!("{} {}", request.method, echo(uri)),
+                );
             match CatalogReadService::new(catalog, &principal)
                 .method(&request.method, &request.params)
                 .await
             {
-                Ok(value) => Response::success(id, value),
-                Err(error) => Response::error_data(
-                    id,
-                    INVALID_PARAMS,
-                    error.message(),
-                    json!({"code":error.code()}),
-                ),
+                Ok(value) => {
+                    caller.note("read", &target);
+                    Response::success(id, value)
+                }
+                Err(error) => {
+                    caller.note(&format!("failed ({})", error.code()), &target);
+                    Response::error_data(
+                        id,
+                        INVALID_PARAMS,
+                        error.message(),
+                        json!({"code":error.code()}),
+                    )
+                }
             }
         }
         "ping" => Response::success(id, json!({})),
@@ -240,6 +254,16 @@ async fn tools_call(
             .call(spec, arguments)
             .await
     };
+    if outcome.is_error {
+        let code = outcome
+            .value
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("error");
+        caller.note(&format!("failed ({code})"), name);
+    } else {
+        caller.note("succeeded", name);
+    }
     let mut result = tool_result(&outcome.value, outcome.is_error);
     if let Some(legacy) = outcome.legacy_value {
         result["content"][0]["text"] =

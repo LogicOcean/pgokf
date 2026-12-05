@@ -16,9 +16,11 @@ use pgokf_workspace::{
     StalePolicy, TOKEN_ENV, Target, TokenRef,
 };
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio_postgres::IsolationLevel;
 use tokio_postgres::types::ToSql;
 
+use crate::service::DomainError;
 use crate::write::{self, WriterConn};
 
 /// Default `limit` for `concept_search` when the caller omits it.
@@ -37,6 +39,9 @@ const WRITER_STATEMENT: Duration = Duration::from_secs(50);
 /// its work and gives it back before it borrows another, so this many run
 /// side by side and the rest wait their turn, for at most [`POOL_WAIT`].
 const READER_CONNECTIONS: usize = 8;
+/// Max concurrent repeatable-read plugin builds so heavy builds never starve
+/// lightweight search/get queries on the reader pool.
+const MAX_CONCURRENT_BUILDS: usize = 4;
 /// The health check's own connection, so it reports whether the catalog can
 /// be reached, not whether every reader happens to be busy.
 const HEALTH_CONNECTIONS: usize = 1;
@@ -63,6 +68,8 @@ pub struct Catalog {
     /// The health check's connection, set up like a reader.
     health: Pool,
     cursor: crate::cursor::CursorCodec,
+    /// Caps concurrent plugin builds so they cannot exhaust the reader pool.
+    build_permits: Semaphore,
     /// The `pgokf_writer` connections, when the operator gave a writer URL:
     /// what the `writer` and `admin` roles need, and what this server does
     /// without entirely when it is not set.
@@ -93,7 +100,9 @@ impl Catalog {
         tenant: Option<&str>,
         force_tls: bool,
         statement_timeout: Option<Duration>,
+        cursor_key: Option<&str>,
     ) -> Result<Self> {
+        let cursor = cursor_codec(cursor_key)?;
         let readers = Pool::new(PoolSettings {
             database_url,
             force_tls,
@@ -121,7 +130,8 @@ impl Catalog {
         reader.finish();
 
         Ok(Self {
-            cursor: cursor_codec()?,
+            cursor,
+            build_permits: Semaphore::new(MAX_CONCURRENT_BUILDS),
             readers,
             health,
             writer: None,
@@ -244,10 +254,11 @@ impl Catalog {
                 let generation = crate::resources::generation(tx).await?;
                 let role = principal.role.to_string();
                 let filter = filter_digest(params);
+                let principal_tag = self.cursor.opaque_principal(&principal.principal_id);
                 let binding = crate::cursor::CursorBinding {
                     method,
                     tenant: self.tenant.as_deref().unwrap_or(""),
-                    principal: &principal.principal_id,
+                    principal: &principal_tag,
                     role: &role,
                     filter: &filter,
                     generation: &generation,
@@ -287,10 +298,11 @@ impl Catalog {
                 let generation = crate::resources::generation(tx).await?;
                 let role = principal.role.to_string();
                 let filter = filter_digest(args);
+                let principal_tag = self.cursor.opaque_principal(&principal.principal_id);
                 let binding = crate::cursor::CursorBinding {
                     method: "concept_search",
                     tenant: self.tenant.as_deref().unwrap_or(""),
-                    principal: &principal.principal_id,
+                    principal: &principal_tag,
                     role: &role,
                     filter: &filter,
                     generation: &generation,
@@ -715,15 +727,24 @@ impl Catalog {
     async fn build_workspace_plugin(&self, args: &Value) -> Result<Value> {
         let target_id = require_str(args, "target")?;
         let target = Target::parse(target_id).ok_or_else(|| {
-            anyhow!("unknown target '{target_id}'; list_plugin_targets names the supported ones")
+            DomainError::InvalidArgument(format!(
+                "unknown target '{target_id}'; list_plugin_targets names the supported ones"
+            ))
         })?;
         let selection = Self::selection_from_args(args)?;
         let options = self.options_from_args(args, target)?;
         // The build holds one repeatable-read snapshot for its whole run, on
-        // a reader connection of its own. Only a build that completed hands
-        // the connection back; one that failed part way closes it, so no
-        // later request inherits whatever state it was left in.
+        // a reader connection of its own, bounded by `build_permits` so heavy
+        // builds never starve concurrent searches or resource reads. Only a
+        // build that completed hands the connection back; one that failed part
+        // way closes it, so no later request inherits whatever state it was
+        // left in.
         let plugin = {
+            let _permit = self
+                .build_permits
+                .acquire()
+                .await
+                .context("acquiring build permit")?;
             let mut build = self.reader().await?;
             let outcome =
                 pgokf_workspace::build_in_transaction(build.client_mut(), &options, &selection)
@@ -851,17 +872,24 @@ fn writer_session(tenant: Option<&str>, statement_timeout: Option<Duration>) -> 
     session
 }
 
-/// The custom harness a `target: custom` build describes (`None` for a
-/// registry target, whose layout is documented and needs no description).
-fn cursor_codec() -> Result<crate::cursor::CursorCodec> {
+/// Build the HMAC cursor codec from an explicit 32-byte base64 key or fresh OS
+/// entropy.
+fn cursor_codec(explicit_key: Option<&str>) -> Result<crate::cursor::CursorCodec> {
     use base64::Engine as _;
     let mut key = [0; 32];
-    if let Some(value) = std::env::var_os("OKF_MCP_CURSOR_KEY") {
+    if let Some(value) = explicit_key {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(value.trim())
+            .map_err(|_| anyhow!("cursor key must be 32 base64-encoded bytes"))?;
+        key = bytes
+            .try_into()
+            .map_err(|_| anyhow!("cursor key must be 32 base64-encoded bytes"))?;
+    } else if let Some(value) = std::env::var_os("OKF_MCP_CURSOR_KEY") {
         let value = value
             .to_str()
             .ok_or_else(|| anyhow!("invalid cursor key encoding"))?;
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(value)
+            .decode(value.trim())
             .map_err(|_| anyhow!("cursor key must be 32 base64-encoded bytes"))?;
         key = bytes
             .try_into()
@@ -950,15 +978,26 @@ fn harness_from_args(args: &Value, target: Target) -> Result<Option<CustomHarnes
     let harness = args
         .get("harness")
         .filter(|h| h.is_object())
-        .ok_or_else(|| anyhow!("target 'custom' needs a 'harness' object: label, kind, and for a skills package skills_dir"))?;
+        .ok_or_else(|| {
+            DomainError::InvalidArgument(
+                "target 'custom' needs a 'harness' object: label, kind, and for a skills package \
+             skills_dir"
+                    .into(),
+            )
+        })?;
     let label = require_str(harness, "label")?;
     let kind = match opt_str(harness, "kind") {
         None => Shape::Skills,
         Some(id) => Shape::parse(id).ok_or_else(|| {
-            anyhow!("unknown harness kind '{id}'; use agent-plugin, skills, instruction-file, prompt-bundle, or generic")
+            DomainError::InvalidArgument(format!(
+                "unknown harness kind '{id}'; use agent-plugin, skills, instruction-file, \
+                 prompt-bundle, or generic"
+            ))
         })?,
     };
-    CustomHarness::new(label, kind, opt_str(harness, "skills_dir")).map(Some)
+    CustomHarness::new(label, kind, opt_str(harness, "skills_dir"))
+        .map(Some)
+        .map_err(|error| DomainError::InvalidArgument(error.to_string()).into())
 }
 
 /// A file's content for the inline result: UTF-8 text as a string, anything
@@ -995,7 +1034,9 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 /// Read a required string argument.
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    opt_str(args, key).ok_or_else(|| anyhow!("missing required string argument '{key}'"))
+    opt_str(args, key).ok_or_else(|| {
+        DomainError::InvalidArgument(format!("missing required string argument '{key}'")).into()
+    })
 }
 
 /// Read an optional string argument (absent or JSON null → `None`).
@@ -1007,10 +1048,9 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 fn opt_i64(args: &Value, key: &str) -> Result<Option<i64>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| anyhow!("argument '{key}' must be an integer")),
+        Some(value) => value.as_i64().map(Some).ok_or_else(|| {
+            DomainError::InvalidArgument(format!("argument '{key}' must be an integer")).into()
+        }),
     }
 }
 
@@ -1018,9 +1058,12 @@ fn opt_i64(args: &Value, key: &str) -> Result<Option<i64>> {
 fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>> {
     match opt_i64(args, key)? {
         None => Ok(None),
-        Some(value) => i32::try_from(value)
-            .map(Some)
-            .map_err(|_| anyhow!("argument '{key}' is out of range for a 32-bit integer")),
+        Some(value) => i32::try_from(value).map(Some).map_err(|_| {
+            DomainError::InvalidArgument(format!(
+                "argument '{key}' is out of range for a 32-bit integer"
+            ))
+            .into()
+        }),
     }
 }
 
@@ -1031,12 +1074,19 @@ fn opt_i64_vec(args: &Value, key: &str) -> Result<Option<Vec<i64>>> {
         Some(Value::Array(items)) => items
             .iter()
             .map(|item| {
-                item.as_i64()
-                    .ok_or_else(|| anyhow!("argument '{key}' must be an array of integers"))
+                item.as_i64().ok_or_else(|| {
+                    DomainError::InvalidArgument(format!(
+                        "argument '{key}' must be an array of integers"
+                    ))
+                    .into()
+                })
             })
             .collect::<Result<Vec<_>>>()
             .map(Some),
-        Some(_) => Err(anyhow!("argument '{key}' must be an array of integers")),
+        Some(_) => Err(DomainError::InvalidArgument(format!(
+            "argument '{key}' must be an array of integers"
+        ))
+        .into()),
     }
 }
 
@@ -1047,14 +1097,19 @@ fn opt_string_vec(args: &Value, key: &str) -> Result<Option<Vec<String>>> {
         Some(Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let text = item
-                    .as_str()
-                    .ok_or_else(|| anyhow!("argument '{key}' must be an array of strings"))?;
+                let text = item.as_str().ok_or_else(|| {
+                    DomainError::InvalidArgument(format!(
+                        "argument '{key}' must be an array of strings"
+                    ))
+                })?;
                 out.push(text.to_owned());
             }
             Ok(Some(out))
         }
-        Some(_) => Err(anyhow!("argument '{key}' must be an array of strings")),
+        Some(_) => Err(DomainError::InvalidArgument(format!(
+            "argument '{key}' must be an array of strings"
+        ))
+        .into()),
     }
 }
 
@@ -1345,7 +1400,7 @@ mod tests {
         // Arrange: a catalog whose every connection the server then closes,
         // as an idle-timeout proxy, a restart or a failover does.
         let marked = format!("{url} application_name=pgokf-mcp-reconnect-test");
-        let catalog = Catalog::connect(&marked, None, false, None)
+        let catalog = Catalog::connect(&marked, None, false, None, None)
             .await
             .expect("connect the catalog");
         catalog.ping().await.expect("the catalog answers at first");
@@ -1545,7 +1600,7 @@ mod tests {
         // Arrange: every reader but one is busy, so a read that holds one
         // reader while it asks for another could never finish.
         let database = ScratchDatabase::create(&url, SKILL_SCHEMA).await;
-        let catalog = Catalog::connect(&database.url(), None, false, None)
+        let catalog = Catalog::connect(&database.url(), None, false, None, None)
             .await
             .expect("connect the catalog");
         let mut busy = Vec::new();
@@ -1590,7 +1645,7 @@ mod tests {
         // Arrange: a tenant-scoped catalog on a transport that bounds
         // statements.
         let bound = std::time::Duration::from_millis(4321);
-        let catalog = Catalog::connect(&url, Some("acme"), false, Some(bound))
+        let catalog = Catalog::connect(&url, Some("acme"), false, Some(bound), None)
             .await
             .expect("connect the catalog");
         let writers = catalog
@@ -1623,7 +1678,7 @@ mod tests {
             return;
         };
         // Arrange: every reader is taken by work that is still running.
-        let catalog = Catalog::connect(&url, None, false, None)
+        let catalog = Catalog::connect(&url, None, false, None, None)
             .await
             .expect("connect the catalog");
         let mut busy = Vec::new();

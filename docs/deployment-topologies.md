@@ -207,7 +207,7 @@ upserted and removed ones deleted. (A content bundle has no on-disk root, so
 | --- | --- | --- |
 | Where object-store I/O happens | The PostgreSQL backend, through the mount | The companion process, over the network |
 | Needs a FUSE mount on the DB host | Yes | **No** |
-| Works with managed PostgreSQL (RDS/Cloud SQL) | Rarely (no host mount) | **Yes** |
+| Works with managed PostgreSQL (RDS / Cloud SQL / Azure Flexible Server) | No (no host mount or custom C/Rust extension install) | **Self-managed / container / Kubernetes PG only** (`pgokf` is a native compiled extension not bundled on PaaS managed PG) |
 | Object-store credentials | On the DB host (mount driver / IAM role) | On the companion only - never near the DB |
 | Availability coupling | DB register/refresh depends on the mount | DB is decoupled; the companion runs anywhere |
 | Incremental sync | `refresh_bundle` re-lists the mount | Re-run the companion; server-side diff |
@@ -375,7 +375,9 @@ Guidance:
   a standby.
 - **Both tiers replicate the metadata and index.** In the **small** tier the
   source bytes in `pgokf.concept_source` replicate too, so `get_concept_source`
-  and `export_sources` work on a standby. In the **enterprise** tier standbys
+  works on a read-only standby (note that access-audit writes skip with a
+  warning when `pg_is_in_recovery()` is true, and `export_sources` is a
+  writable-primary operation). In the **enterprise** tier standbys
   read sources through the same lake mount as the primary (mount them the same
   way), or simply do not store sources on standbys at all.
 

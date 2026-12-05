@@ -20,10 +20,58 @@
 
 use std::path::Path;
 
-use pgrx::datum::{FromDatum, IntoDatum};
-use pgrx::spi::SpiHeapTupleData;
+use pgrx::datum::{DatumWithOid, FromDatum, IntoDatum};
+use pgrx::spi::{Spi, SpiHeapTupleData};
 
 use crate::errors::CatalogError;
+
+/// Execute a read-only `SELECT` expected to return at most one single-column
+/// row, without assigning a `PostgreSQL` `TransactionId`.
+///
+/// Unlike `Spi::get_one` (which opens a mutable SPI session via
+/// `Spi::connect_mut` → `client.update` → `Spi::mark_mutable`, crashing on
+/// read replicas and parallel workers and burning an XID on every call, and
+/// raising `SpiError::InvalidPosition` on zero rows), this uses `Spi::connect`
+/// + `client.select` and returns `Ok(None)` cleanly on an empty result.
+///
+/// # Errors
+///
+/// Returns a [`CatalogError`] when the query fails or the column cannot be
+/// decoded as `T`.
+pub(crate) fn get_one_opt<T: FromDatum + IntoDatum>(
+    query: &str,
+    context: &str,
+) -> Result<Option<T>, CatalogError> {
+    get_one_opt_with_args(query, &[], context)
+}
+
+/// Execute a parameterized read-only `SELECT` expected to return at most one
+/// single-column row, without assigning a `PostgreSQL` `TransactionId`.
+///
+/// Returns `Ok(None)` when the query yields zero rows or a SQL `NULL`.
+///
+/// # Errors
+///
+/// Returns a [`CatalogError`] when the query fails or the column cannot be
+/// decoded as `T`.
+pub(crate) fn get_one_opt_with_args<T: FromDatum + IntoDatum>(
+    query: &str,
+    args: &[DatumWithOid<'_>],
+    context: &str,
+) -> Result<Option<T>, CatalogError> {
+    Spi::connect(|client| {
+        let table = client.select(query, Some(1), args).map_err(|error| {
+            CatalogError::internal(format!("{context}: {error}"), Path::new(""))
+        })?;
+        if table.is_empty() {
+            return Ok(None);
+        }
+        table
+            .first()
+            .get_one::<T>()
+            .map_err(|error| CatalogError::internal(format!("{context}: {error}"), Path::new("")))
+    })
+}
 
 /// Read a nullable column at `ordinal` (1-based) from an SPI row.
 ///

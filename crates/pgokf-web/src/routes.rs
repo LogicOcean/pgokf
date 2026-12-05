@@ -195,10 +195,15 @@ pub(crate) fn router(app: Shared) -> Router {
         .route("/static/{file}", get(static_asset))
         .nest("/api", api)
         .fallback(not_found)
+        .layer(middleware::from_fn_with_state(app.clone(), authenticate))
         .layer(ConcurrencyLimitLayer::new(MAX_IN_FLIGHT))
+        // Unauthenticated lightweight liveness/readiness probe for load
+        // balancers and Azure Container Apps: sits outside auth and the
+        // concurrency limit so probes never stall behind heavy traffic or
+        // leak catalog metadata.
+        .route("/healthz", get(healthz))
         .layer(middleware::from_fn(request_timeout))
         .layer(middleware::from_fn(shape_errors))
-        .layer(middleware::from_fn_with_state(app.clone(), authenticate))
         .layer(middleware::from_fn(same_origin_writes))
         // Outermost, because a layer wraps everything added before it: the
         // 401s, the cross-site refusal and the sign-in redirect are answers
@@ -264,7 +269,7 @@ async fn authenticate(State(app): State<Shared>, mut request: Request, next: Nex
     // store; everything else is resolved, and a store that cannot answer is
     // an honest 503 - not a request quietly treated as anonymous.
     let path = request.uri().path().to_owned();
-    let principal = if path.starts_with("/static/") {
+    let principal = if path.starts_with("/static/") || path == "/healthz" {
         None
     } else {
         match app.auth.identify(request.headers(), peer).await {
@@ -327,7 +332,7 @@ fn identity_unavailable(error: anyhow::Error, path: &str) -> Response {
 fn open_to_anyone(path: &str) -> bool {
     matches!(
         path,
-        "/login" | "/login/provider" | "/logout" | "/auth/callback" | "/api/health"
+        "/login" | "/login/provider" | "/logout" | "/auth/callback" | "/api/health" | "/healthz"
     ) || path.starts_with("/static/")
 }
 
@@ -345,8 +350,9 @@ async fn same_origin_writes(request: Request, next: Next) -> Response {
 }
 
 /// Whether the browser says the request came from this site: the fetch
-/// metadata header when present, else the `Origin` against the `Host`. A
-/// request with neither (a non-browser client) passes.
+/// metadata header when present, else the `Origin` scheme + host against `Host`
+/// (and `X-Forwarded-Proto` when fronted by a TLS-terminating proxy). A request
+/// with neither (a non-browser client) passes.
 fn same_origin(headers: &HeaderMap) -> bool {
     match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         Some("same-origin" | "none") => true,
@@ -355,9 +361,25 @@ fn same_origin(headers: &HeaderMap) -> bool {
             headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
             headers.get(header::HOST).and_then(|v| v.to_str().ok()),
         ) {
-            (Some(origin), Some(host)) => origin
-                .split_once("://")
-                .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(host)),
+            (Some(origin), Some(host)) => {
+                let Some((scheme, rest)) = origin.split_once("://") else {
+                    return false;
+                };
+                if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+                    return false;
+                }
+                if let Some(proto) = headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    && !scheme.eq_ignore_ascii_case(proto)
+                {
+                    return false;
+                }
+                rest.eq_ignore_ascii_case(host)
+            }
             (Some(_), None) => false,
             (None, _) => true,
         },
@@ -392,7 +414,7 @@ async fn request_timeout(request: Request, next: Next) -> Response {
 /// arrive as plain text and are re-rendered the same way.
 async fn shape_errors(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_api = path == "/api" || path.starts_with("/api/") || path == "/healthz";
     let response = next.run(request).await;
     let status = response.status();
     if !(status.is_client_error() || status.is_server_error()) {
@@ -3287,15 +3309,67 @@ async fn ensure_sources(db: &Db) -> Result<(), AppError> {
     }
 }
 
+/// Refuse modifying or deleting a skill package manifest or any file inside a
+/// stored skill package root (including root-level packages), matching
+/// `pgokf-mcp`'s write guard.
+async fn ensure_not_skill_package_path(
+    writer: &Db,
+    bundle_id: i64,
+    path: &str,
+) -> Result<(), AppError> {
+    if is_skill_manifest_path(path) {
+        return Err(AppError::bad_request(format!(
+            "{path} is a skill package manifest; skill packages are managed whole rather than \
+             changed as single documents."
+        )));
+    }
+    let roots = writer.skill_package_roots(bundle_id).await?;
+    for root in roots {
+        if root.is_empty() {
+            if path.starts_with("scripts/")
+                || path.starts_with("references/")
+                || path.starts_with("assets/")
+            {
+                return Err(AppError::bad_request(format!(
+                    "{path} belongs to the root skill package and cannot be changed individually."
+                )));
+            }
+        } else if path.starts_with(&format!("{root}/")) {
+            return Err(AppError::bad_request(format!(
+                "{path} belongs to skill package {root} and cannot be changed individually."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_skill_manifest_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "skill.md" || lower.ends_with("/skill.md")
+}
+
 /// Apply a change to a bundle through its store, one change at a time
 /// across the process (a content resync is a full snapshot; a directory
-/// write plus refresh must not interleave with another).
+/// write plus refresh must not interleave with another). When `forbid_overwrite`
+/// is true (an Uploader without the Editor role), existing paths are checked
+/// **inside** the lock so concurrent uploads cannot race past the check.
 async fn apply_change(
     app: &App,
     writer: &Db,
     store: &DocumentStore,
     changes: Vec<BundleFile>,
     removals: &[String],
+) -> Result<SyncOutcome, AppError> {
+    apply_change_inner(app, writer, store, changes, removals, false).await
+}
+
+async fn apply_change_inner(
+    app: &App,
+    writer: &Db,
+    store: &DocumentStore,
+    changes: Vec<BundleFile>,
+    removals: &[String],
+    forbid_overwrite: bool,
 ) -> Result<SyncOutcome, AppError> {
     let _one_at_a_time = app.rebuilds.lock().await;
     // A content change rewrites the whole bundle, so it must not interleave
@@ -3306,11 +3380,28 @@ async fn apply_change(
         Some(name) => Some(writer.lock_content_bundle(name).await?),
         None => None,
     };
-    let outcome = store.apply(writer, changes, removals).await;
+    let outcome = async {
+        if forbid_overwrite {
+            for document in &changes {
+                if store.holds(writer, &document.path).await? {
+                    return Err(AppError::bad_request(format!(
+                        "{} already exists in this bundle. Replacing a document needs the editor \
+                         role; upload it under a different name, or ask an editor.",
+                        document.path
+                    )));
+                }
+            }
+        }
+        store
+            .apply(writer, changes, removals)
+            .await
+            .map_err(AppError::from)
+    }
+    .await;
     if let Some(lock) = across_writers {
         lock.release().await;
     }
-    Ok(outcome?)
+    outcome
 }
 
 /// The store of a bundle, or why it cannot be changed from here.
@@ -4075,6 +4166,15 @@ async fn upload_documents(app: &App, access: &Access<'_>, multipart: Multipart) 
         } else {
             format!("{directory}/{file_name}")
         };
+        if is_skill_manifest_path(&path) {
+            return Err(AppError::bad_request(format!(
+                "{path} is a skill package manifest; skill packages are managed whole rather than \
+                 uploaded as single documents."
+            )));
+        }
+        if let UploadTarget::Existing(store) = &target {
+            ensure_not_skill_package_path(access.writer, store.bundle_id(), &path).await?;
+        }
         let text = std::str::from_utf8(bytes)
             .map_err(|_| AppError::bad_request(format!("{name} is not UTF-8 text.")))?;
         let mut document =
@@ -4092,27 +4192,11 @@ async fn upload_documents(app: &App, access: &Access<'_>, multipart: Multipart) 
             bytes: document.render().into_bytes(),
         });
     }
-    // Adding is an uploader's; replacing is an editor's. Without this an
-    // uploader could overwrite any document by uploading at its path - and
-    // the upload sets earlier verifications aside, so it also knocked an
-    // approved document back into the review queue.
-    if !access.who.role.allows(Role::Editor)
-        && let UploadTarget::Existing(store) = &target
-    {
-        for document in &documents {
-            if store.holds(access.writer, &document.path).await? {
-                return Err(AppError::bad_request(format!(
-                    "{} already exists in this bundle. Replacing a document needs the editor \
-                     role; upload it under a different name, or ask an editor.",
-                    document.path
-                )));
-            }
-        }
-    }
+    let forbid_overwrite = !access.who.role.allows(Role::Editor);
     let count = documents.len();
     let outcome = match &target {
         UploadTarget::Existing(store) => {
-            apply_change(app, access.writer, store, documents, &[]).await?
+            apply_change_inner(app, access.writer, store, documents, &[], forbid_overwrite).await?
         }
         UploadTarget::New(name) => create_bundle_with(app, access, name, documents).await?,
     };
@@ -4173,6 +4257,7 @@ async fn edit_submit(
     let access = require(&app, &session, Role::Editor, &next)?;
     let (store, concept, current) = editable_document(&app, bundle_id, &concept_id).await?;
     ensure_store_sources(&store, access.writer).await?;
+    ensure_not_skill_package_path(access.writer, bundle_id, &concept.path).await?;
     let concept_url = concept_href(bundle_id, &concept_id);
     if form.action == "delete" {
         apply_change(
@@ -4308,6 +4393,8 @@ struct ReviewForm {
     decision: String,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    expected_hash: String,
 }
 
 async fn concept_review(
@@ -4318,40 +4405,79 @@ async fn concept_review(
 ) -> PageResult {
     let concept_url = concept_href(bundle_id, &concept_id);
     let access = require(&app, &session, Role::Approver, &concept_url)?;
-    let (store, concept, current) = editable_document(&app, bundle_id, &concept_id).await?;
-    ensure_store_sources(&store, access.writer).await?;
-    let mut document = Document::parse(&current)
-        .map_err(|e| AppError::bad_request(format!("The stored document does not parse: {e}")))?;
+    let initial_store = open_store(&app, bundle_id)
+        .await?
+        .map_err(AppError::bad_request)?;
+    ensure_store_sources(&initial_store, access.writer).await?;
     let actor = access.who.actor();
     let note = non_empty(&form.note);
-    let outcome = match form.decision.as_str() {
-        "approve" => {
-            document.record_verification(&actor, &now_iso(), note.as_deref());
-            "Approved: the document is now human-reviewed."
-        }
-        "send-back" => {
-            document.send_back(&actor, &now_iso(), note.as_deref());
-            "Sent back: the document is a draft again."
-        }
-        _ => return Err(AppError::bad_request("Choose approve or send back.")),
+    let expected_hash = non_empty(&form.expected_hash);
+
+    // Serialize read-check-modify-write under the bundle lock so an edit cannot
+    // race between what the reviewer inspected and the verification recorded.
+    let _one_at_a_time = app.rebuilds.lock().await;
+    let across_writers = match initial_store.content_name() {
+        Some(name) => Some(access.writer.lock_content_bundle(name).await?),
+        None => None,
     };
-    document.validate(&concept.path).map_err(|e| {
-        AppError::bad_request(format!("The reviewed document would not parse: {e}"))
-    })?;
-    apply_change(
-        &app,
-        access.writer,
-        &store,
-        vec![BundleFile {
-            path: concept.path.clone(),
-            bytes: document.render().into_bytes(),
-        }],
-        &[],
-    )
-    .await?;
+    let result = async {
+        let (store, concept, current) = editable_document(&app, bundle_id, &concept_id).await?;
+        ensure_not_skill_package_path(access.writer, bundle_id, &concept.path).await?;
+        if let Some(expected) = expected_hash.as_deref()
+            && expected != concept.file_hash
+        {
+            return Err(AppError::with(
+                StatusCode::CONFLICT,
+                "This document changed while you were reviewing it; reload the page and review \
+                 the latest version.",
+            ));
+        }
+        let mut document = Document::parse(&current).map_err(|e| {
+            AppError::bad_request(format!("The stored document does not parse: {e}"))
+        })?;
+        let outcome = match form.decision.as_str() {
+            "approve" => {
+                // Four-eyes separation: the person who authored or last edited
+                // a document cannot self-approve it to `human-reviewed`.
+                if document.actor_of("generated").as_deref() == Some(actor.as_str()) {
+                    return Err(AppError::forbidden_message(
+                        "You cannot approve a document you authored or last edited; ask another \
+                         approver to review it.",
+                    ));
+                }
+                document.record_verification(&actor, &now_iso(), note.as_deref());
+                "Approved: the document is now human-reviewed."
+            }
+            "send-back" => {
+                document.send_back(&actor, &now_iso(), note.as_deref());
+                "Sent back: the document is a draft again."
+            }
+            _ => return Err(AppError::bad_request("Choose approve or send back.")),
+        };
+        document.validate(&concept.path).map_err(|e| {
+            AppError::bad_request(format!("The reviewed document would not parse: {e}"))
+        })?;
+        store
+            .apply(
+                access.writer,
+                vec![BundleFile {
+                    path: concept.path.clone(),
+                    bytes: document.render().into_bytes(),
+                }],
+                &[],
+            )
+            .await
+            .map_err(AppError::from)?;
+        Ok((concept.path, outcome))
+    }
+    .await;
+    if let Some(lock) = across_writers {
+        lock.release().await;
+    }
+    let (path, outcome) = result?;
     eprintln!(
-        "pgokf-web: {actor} reviewed {bundle_id}:{} ({})",
-        concept.path, form.decision
+        "pgokf-web: {actor} reviewed {bundle_id}:{path} ({})",
+        form.decision
     );
     Ok(redirect(&format!(
         "{concept_url}?notice={}",
@@ -4512,6 +4638,7 @@ struct PasswordForm {
 async fn profile_password(
     State(app): State<Shared>,
     session: Session,
+    headers: axum::http::HeaderMap,
     Form(form): Form<PasswordForm>,
 ) -> PageResult {
     let person = signed_in(&session, "/profile")?;
@@ -4519,20 +4646,23 @@ async fn profile_password(
         .auth
         .users()
         .ok_or_else(|| AppError::not_found("This page"))?;
-    let problem = if users
-        .verify(&person.subject, &form.current, session.peer)
-        .await?
-        .is_none()
-    {
+    let client = app.trusted_proxies.client_ip(&headers, session.peer);
+    let permit = users.permit().await;
+    let verified = users.verify(&person.subject, &form.current, client).await?;
+    let problem = if verified.is_none() {
+        drop(permit);
         Some("The current password is wrong.".to_owned())
     } else if form.new != form.again {
+        drop(permit);
         Some("The new passwords do not match.".to_owned())
     } else {
-        users
+        let err = users
             .set_password(&person.subject, &form.new)
             .await
             .err()
-            .map(|e| e.to_string())
+            .map(|e| e.to_string());
+        drop(permit);
+        err
     };
     match problem {
         None => {
@@ -4778,6 +4908,7 @@ async fn change_user(
     match form.action.as_str() {
         "add" => {
             let role = Role::parse(&form.role).ok_or_else(|| anyhow::anyhow!("choose a role"))?;
+            let _permit = users.permit().await;
             users
                 .add_user(
                     name,
@@ -4797,6 +4928,7 @@ async fn change_user(
             Ok(format!("{name} is now {}.", role.id()))
         }
         "password" => {
+            let _permit = users.permit().await;
             users.set_password(name, &form.password).await?;
             Ok(format!("Password reset for {name}."))
         }
@@ -5688,7 +5820,8 @@ async fn admin_mcp_tokens(
     match form.action.as_str() {
         "mint" => {
             let Some(role) = McpRole::parse(&form.role) else {
-                return refused("Choose a role: reader or builder.".to_owned()).await;
+                return refused("Choose a role: reader, builder, writer, or admin.".to_owned())
+                    .await;
             };
             if valid_token_name(name).is_err() {
                 return refused(
@@ -6575,36 +6708,45 @@ async fn registry_register(
     );
     let mut notice = graph_outcome_notice(&receipt, draft.project);
     if let Some((label, kind, secret)) = draft.credential {
-        match producer
-            .set_credential(&receipt.repository_id, label, kind, secret)
-            .await
-        {
-            Ok(()) => {
-                eprintln!(
-                    "pgokf-web: {} set a {kind} credential ({label}) on registry repository {}",
-                    person.actor(),
-                    receipt.repository_id
-                );
-                notice = format!(
-                    "{notice} The credential {label} ({kind}) is set, so the first reconcile \
-                     is already authenticated."
-                );
-            }
-            // The repository IS registered; only the credential did not
-            // land. Say exactly that, and where to finish the job.
-            Err(error) => {
-                return repository_new_refused(
-                    app,
-                    session,
-                    format!(
-                        "Repository {} registered (id {}), but setting its credential \
-                         failed: {} Set it from the repository's page.",
-                        draft.project,
-                        receipt.repository_id,
-                        error.message()
-                    ),
-                    error.is_unavailable(),
-                );
+        if receipt.already_registered {
+            // Do not silently overwrite an existing repository's fetch
+            // credential on an idempotent re-registration.
+            notice = format!(
+                "{notice} Existing fetch credentials were left unchanged; update or rotate \
+                 credentials explicitly from this repository's page."
+            );
+        } else {
+            match producer
+                .set_credential(&receipt.repository_id, label, kind, secret)
+                .await
+            {
+                Ok(()) => {
+                    eprintln!(
+                        "pgokf-web: {} set a {kind} credential ({label}) on registry repository {}",
+                        person.actor(),
+                        receipt.repository_id
+                    );
+                    notice = format!(
+                        "{notice} The credential {label} ({kind}) is set, so the first reconcile \
+                         is already authenticated."
+                    );
+                }
+                // The repository IS registered; only the credential did not
+                // land. Say exactly that, and where to finish the job.
+                Err(error) => {
+                    return repository_new_refused(
+                        app,
+                        session,
+                        format!(
+                            "Repository {} registered (id {}), but setting its credential \
+                             failed: {} Set it from the repository's page.",
+                            draft.project,
+                            receipt.repository_id,
+                            error.message()
+                        ),
+                        error.is_unavailable(),
+                    );
+                }
             }
         }
     }
@@ -6804,6 +6946,23 @@ async fn admin_repository(
 // ---------------------------------------------------------------------------
 // JSON API
 // ---------------------------------------------------------------------------
+
+/// Lightweight unauthenticated liveness/readiness probe (`GET /healthz`) for
+/// Azure Container Apps and load balancers. Never exposes catalog counts,
+/// versions, or internal configuration.
+async fn healthz(State(app): State<Shared>) -> Response {
+    match app.db.ping().await {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(error) => {
+            eprintln!("pgokf-web: /healthz failed: {error:#}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "status": "degraded" })),
+            )
+                .into_response()
+        }
+    }
+}
 
 async fn api_health(State(app): State<Shared>) -> Result<Json<Value>, AppError> {
     let mut health = app.db.health().await?;
@@ -8380,15 +8539,25 @@ pub(crate) mod filters {
     }
 
     /// `{{ text|linkify }}`: escape the text and turn `http(s)://` URLs into
-    /// links. Returns HTML, so the template marks it `|safe`.
+    /// links while preserving whitespace (spaces, tabs, newlines). Returns HTML,
+    /// so the template marks it `|safe`.
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn linkify<T: Display>(value: T) -> askama::Result<String> {
         let text = value.to_string();
         let mut out = String::with_capacity(text.len() + 32);
-        for (index, word) in text.split(' ').enumerate() {
-            if index > 0 {
-                out.push(' ');
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let ws_len = rest
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(rest.len());
+            if ws_len > 0 {
+                out.push_str(&rest[..ws_len]);
+                rest = &rest[ws_len..];
+                continue;
             }
+            let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = &rest[..word_len];
+            rest = &rest[word_len..];
             let escaped = crate::markdown::escape(word);
             if word.starts_with("http://") || word.starts_with("https://") {
                 use std::fmt::Write as _;
@@ -10723,8 +10892,14 @@ mod tests {
             WHERE b.name = p_name AND b.source_type = 'content'
               AND b.tenant_id
                   = coalesce(nullif(current_setting('pgokf.tenant', true), ''), 'default');
-            IF pg_try_advisory_lock(hashtext('pgokf.content_bundle'), hashtext(p_name)) THEN
-                PERFORM pg_advisory_unlock(hashtext('pgokf.content_bundle'), hashtext(p_name));
+            IF pg_try_advisory_lock(
+                hashtext('pgokf.content_bundle:' || coalesce(nullif(current_setting('pgokf.tenant', true), ''), 'default')),
+                hashtext(p_name)
+            ) THEN
+                PERFORM pg_advisory_unlock(
+                    hashtext('pgokf.content_bundle:' || coalesce(nullif(current_setting('pgokf.tenant', true), ''), 'default')),
+                    hashtext(p_name)
+                );
                 INSERT INTO pgokf.calls VALUES ('register_bundle_content',
                     p_name || ' UNLOCKED paths=' || coalesce(array_length(p_paths, 1), 0));
             ELSE

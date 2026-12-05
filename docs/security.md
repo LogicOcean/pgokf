@@ -459,8 +459,9 @@ connections) against slow-client floods.
   in number and wait, so a flood of well-shaped wrong tokens costs the
   catalog a fixed amount and never queues behind work; the body is then
   bounded and buffered before a slot is taken, and `/healthz` - which proves
-  both connections, the lookup included - sits outside that budget. Two roles form a ladder
-  (`reader` < `builder`); host-only tool arguments (a plugin's `output_dir`)
+  both pools, the lookup included - sits outside that budget. Four roles form a ladder
+  (`reader` < `builder` < `writer` < `admin`, where `writer` and `admin` also require
+  `OKF_PG_WRITER_URL`); host-only tool arguments (a plugin's `output_dir`)
   are refused over HTTP so a remote caller cannot make the server write to its
   own disk. The browser `Origin` is validated against an allow-list, and no
   token, body, or digest is written to a log line. One process serves one

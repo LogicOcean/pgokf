@@ -146,17 +146,33 @@ fn validate_limits(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+async fn connect_catalog(cli: &Cli) -> Result<Option<Catalog>> {
+    if !cli.apply {
+        return Ok(None);
+    }
+    let database_url = cli
+        .database_url
+        .as_deref()
+        .context("--apply requires --database-url or OKF_PG_URL")?;
+    let catalog = Catalog::connect_optional_tenant(
+        database_url,
+        cli.tls,
+        cli.tenant.as_deref(),
+        &cli.bundle_name,
+    )
+    .await?;
+    Ok(Some(catalog))
+}
+
 async fn run(cli: Cli) -> Result<()> {
     validate_limits(&cli)?;
     let (client, source) = confluence_client(&cli)?;
-    let tenant = cli
-        .tenant
-        .clone()
-        .unwrap_or_else(|| DEFAULT_TENANT.to_owned());
-    ensure!(
-        !tenant.trim().is_empty() && !tenant.contains('\0'),
-        "tenant must be nonempty and contain no NUL"
-    );
+    if let Some(explicit_tenant) = cli.tenant.as_deref() {
+        ensure!(
+            !explicit_tenant.trim().is_empty() && !explicit_tenant.contains('\0'),
+            "tenant must be nonempty and contain no NUL"
+        );
+    }
     ensure!(
         !cli.bundle_name.trim().is_empty() && !cli.bundle_name.contains('\0'),
         "bundle name must be nonempty and contain no NUL"
@@ -171,19 +187,22 @@ async fn run(cli: Cli) -> Result<()> {
         .map(snapshot::read_pending)
         .transpose()?
         .flatten();
-    let mut catalog = if cli.apply {
-        let database_url = cli
-            .database_url
-            .as_deref()
-            .context("--apply requires --database-url or OKF_PG_URL")?;
-        Some(Catalog::connect(database_url, cli.tls, &tenant, &cli.bundle_name).await?)
-    } else {
-        None
-    };
+    let catalog = connect_catalog(&cli).await?;
+    let tenant = catalog.as_ref().map_or_else(
+        || {
+            cli.tenant
+                .clone()
+                .unwrap_or_else(|| DEFAULT_TENANT.to_owned())
+        },
+        |c| c.tenant().to_owned(),
+    );
     let (previous, pending_status) =
         settle_pending(catalog.as_ref(), state_file, checkpoint, pending).await?;
     let pages = client.crawl_space(&cli.space_id, cli.max_pages).await?;
     let documents = convert_pages(&source, &pages)?;
+    // Release raw Confluence XHTML pages before checking/sending the snapshot
+    // to PostgreSQL so peak memory stays bounded inside 1 GiB container jobs.
+    drop(pages);
     let snapshot_bytes = snapshot::ensure_snapshot_size(&documents, cli.max_snapshot_bytes)?;
     let mut next = Snapshot::new(source, cli.bundle_name.clone(), tenant, &documents)?;
     if let Some(catalog) = &catalog {
@@ -214,7 +233,7 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(path) = &cli.output_dir {
         snapshot::export(path, &next, &documents)?;
     }
-    if let Some(catalog) = &mut catalog {
+    if let Some(mut catalog) = catalog {
         let state_file = state_file.context("--apply requires --state-file")?;
         let report = catalog
             .apply(
@@ -229,6 +248,7 @@ async fn run(cli: Cli) -> Result<()> {
             "the import committed but its checkpoint was not promoted; the next --apply promotes it",
         )?;
         result["catalog"] = serde_json::to_value(report)?;
+        catalog.close().await;
     }
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

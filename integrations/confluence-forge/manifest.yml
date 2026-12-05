@@ -49,9 +49,12 @@ modules:
       remote: pgokf
       route:
         path: /forge/confluence/events
+      # Keep appSystemToken disabled until a downstream Confluence sync worker
+      # actually consumes it; enabling it sends a live site-wide OAuth token on
+      # every event delivery.
       auth:
         appSystemToken:
-          enabled: true
+          enabled: false
 
 remotes:
   - key: pgokf
@@ -61,14 +64,11 @@ remotes:
 
 permissions:
   scopes:
-    # The app system token delivered with each event.
-    - read:app-system-token
     # Page, comment, and permission events, and reading page bodies.
     - read:confluence-content.summary
     # Task events.
     - read:confluence-content.all
-    # Required by Forge for trashed and deleted page events; also used to
-    # publish approved changes.
-    - write:confluence-content
     # Resolve the acting user's email for `human:<email>` attribution.
     - read:email-address:confluence
+    # Only add `read:app-system-token` and `write:confluence-content` when a
+    # write-back / active-fetch Confluence worker is deployed behind this receiver.

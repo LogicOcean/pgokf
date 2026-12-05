@@ -37,9 +37,13 @@
 // occurrence would harm readability more than it helps.
 #![allow(clippy::doc_markdown)]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
@@ -50,6 +54,13 @@ mod pool;
 
 pub use deadpool_postgres::{PoolError, TimeoutType};
 pub use pool::{Borrowed, Pool, PoolSettings, Session, TransactionError};
+
+/// Default TCP keepalive settings applied to every companion connection so
+/// cloud load balancers (such as Azure Load Balancer's 4-minute idle timeout)
+/// do not silently drop long-running sessions.
+const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const DEFAULT_KEEPALIVE_RETRIES: u32 = 3;
 
 /// Scope the session to one pgokf tenant: sets the `pgokf.tenant` GUC for the
 /// connection (session-wide, not transaction-local), so every later catalog
@@ -71,15 +82,32 @@ pub async fn set_tenant(client: &Client, tenant: &str) -> Result<()> {
     Ok(())
 }
 
+/// Scope the current transaction to one pgokf tenant (`is_local = true`), safe
+/// for transaction-pooled deployments (such as PgBouncer transaction mode).
+///
+/// # Errors
+///
+/// Returns an error if the `set_config` call fails.
+pub async fn set_tenant_local(client: &Client, tenant: &str) -> Result<()> {
+    client
+        .execute(
+            "SELECT pg_catalog.set_config('pgokf.tenant', $1, true)",
+            &[&tenant],
+        )
+        .await
+        .context("failed to set transaction-local pgokf.tenant")?;
+    Ok(())
+}
+
 /// Connect to PostgreSQL, returning the [`Client`] and the [`JoinHandle`] of the
 /// background task driving the connection's protocol future.
 ///
 /// TLS is required when `force_tls` is set (the companion's `--tls` flag) or
 /// the connection string's `sslmode` is `require`; otherwise the link uses
 /// `NoTls` (the default), exactly as before. See [`connection_config`] for why
-/// forcing TLS also rewrites the `sslmode`. The caller keeps the handle to
-/// `.await` (or drop) after it drops the client, so any transport error is
-/// surfaced on shutdown.
+/// forcing TLS also rewrites the `sslmode`. Custom enterprise root CAs can be
+/// supplied via `sslrootcert` in the connection string or the `OKF_PG_CA_CERT`
+/// / `PGSSLROOTCERT` environment variables.
 ///
 /// # Errors
 ///
@@ -87,13 +115,87 @@ pub async fn set_tenant(client: &Client, tenant: &str) -> Result<()> {
 /// store cannot be built, or the connection cannot be established - including
 /// when TLS is required and the server declines it.
 pub async fn connect(database_url: &str, force_tls: bool) -> Result<(Client, JoinHandle<()>)> {
-    let config = connection_config(database_url, force_tls)?;
+    let (cleaned_url, sslrootcert) = extract_sslrootcert(database_url);
+    let config = connection_config(&cleaned_url, force_tls)?;
 
     if should_use_tls(config.get_ssl_mode(), force_tls) {
-        let tls = rustls_connector()?;
+        let tls = rustls_connector_with_ca(sslrootcert.as_deref())?;
         spawn_connection(&config, tls).await
     } else {
         spawn_connection(&config, NoTls).await
+    }
+}
+
+/// Extract an optional `sslrootcert` parameter from a URI or key-value
+/// connection string (which `tokio-postgres` itself ignores or rejects) and
+/// return the cleaned connection string alongside the extracted path.
+pub(crate) fn extract_sslrootcert(database_url: &str) -> (String, Option<PathBuf>) {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        let Some((base, query)) = database_url.split_once('?') else {
+            return (database_url.to_owned(), None);
+        };
+        let mut kept = Vec::new();
+        let mut cert = None;
+        for pair in query.split('&') {
+            if let Some(value) = pair.strip_prefix("sslrootcert=") {
+                if !value.is_empty() {
+                    cert = Some(PathBuf::from(percent_decode_simple(value)));
+                }
+            } else if !pair.is_empty() {
+                kept.push(pair);
+            }
+        }
+        let rebuilt = if kept.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}?{}", kept.join("&"))
+        };
+        return (rebuilt, cert);
+    }
+    let mut kept = Vec::new();
+    let mut cert = None;
+    for token in database_url.split_whitespace() {
+        if let Some(value) = token.strip_prefix("sslrootcert=") {
+            let trimmed = value.trim_matches('\'');
+            if !trimmed.is_empty() {
+                cert = Some(PathBuf::from(trimmed));
+            }
+        } else {
+            kept.push(token);
+        }
+    }
+    if cert.is_some() {
+        (kept.join(" "), cert)
+    } else {
+        (database_url.to_owned(), None)
+    }
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -104,13 +206,15 @@ pub async fn connect(database_url: &str, force_tls: bool) -> Result<(Client, Joi
 ///
 /// Returns an error when the string is not a valid connection string.
 pub fn parse_config(database_url: &str) -> Result<Config> {
-    database_url
+    let (cleaned, _) = extract_sslrootcert(database_url);
+    cleaned
         .parse()
         .context("parsing the PostgreSQL connection string")
 }
 
-/// Parse a connection string and apply the companion's TLS policy: the
-/// [`Config`] every connection - single or pooled - must be built from.
+/// Parse a connection string and apply the companion's TLS and TCP keepalive
+/// policies: the [`Config`] every connection - single or pooled - must be built
+/// from.
 ///
 /// With `force_tls`, an `sslmode` weaker than `require` is raised to it.
 /// Choosing a TLS connector is not enough on its own: under `prefer` (the
@@ -128,17 +232,45 @@ pub fn connection_config(database_url: &str, force_tls: bool) -> Result<Config> 
     if force_tls && matches!(config.get_ssl_mode(), SslMode::Disable | SslMode::Prefer) {
         config.ssl_mode(SslMode::Require);
     }
+    // Enable TCP keepalives so idle connections survive cloud load balancers
+    // (e.g., Azure Load Balancer's 4-minute idle timeout).
+    config
+        .keepalives(true)
+        .keepalives_idle(DEFAULT_KEEPALIVE_IDLE)
+        .keepalives_interval(DEFAULT_KEEPALIVE_INTERVAL)
+        .keepalives_retries(DEFAULT_KEEPALIVE_RETRIES);
     Ok(config)
 }
 
 /// The rustls-backed TLS connector [`connect`] uses, for callers that build a
-/// pool and need the same trust configuration (native roots, aws-lc-rs).
+/// pool and need the same trust configuration (native roots, optional custom
+/// corporate CA from `OKF_PG_CA_CERT` / `PGSSLROOTCERT`, aws-lc-rs).
 ///
 /// # Errors
 ///
-/// Returns an error when the native root store cannot be loaded.
+/// Returns an error when the root store cannot be loaded or the custom CA file
+/// cannot be read.
 pub fn rustls_connector() -> Result<MakeRustlsConnect> {
-    build_rustls_connector().context("building the PostgreSQL TLS connector")
+    rustls_connector_with_ca(None)
+}
+
+/// Build a rustls TLS connector honoring an explicit `sslrootcert` path (or
+/// falling back to `OKF_PG_CA_CERT` / `PGSSLROOTCERT`) on top of platform
+/// native roots.
+///
+/// # Errors
+///
+/// Returns an error when the custom CA file cannot be read/parsed or when no
+/// root certificates are available.
+pub fn rustls_connector_with_ca(extra_ca_path: Option<&Path>) -> Result<MakeRustlsConnect> {
+    build_rustls_connector(extra_ca_path).context("building the PostgreSQL TLS connector")
+}
+
+/// Extract an explicit `sslrootcert` path from a database URL (if present) for
+/// callers constructing their own `deadpool-postgres` pool.
+#[must_use]
+pub fn sslrootcert_from_url(database_url: &str) -> Option<PathBuf> {
+    extract_sslrootcert(database_url).1
 }
 
 /// Decide whether to negotiate TLS for this connection.
@@ -184,7 +316,7 @@ where
 /// The `aws_lc_rs` crypto provider (rustls' default) is selected explicitly so
 /// no process-wide default provider needs to be installed - avoiding a global
 /// mutation and the ambiguity of the tree carrying more than one provider.
-fn build_rustls_connector() -> Result<MakeRustlsConnect> {
+fn build_rustls_connector(extra_ca_path: Option<&Path>) -> Result<MakeRustlsConnect> {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     for certificate in native.certs {
@@ -192,10 +324,44 @@ fn build_rustls_connector() -> Result<MakeRustlsConnect> {
         // the whole connection; the remaining roots still anchor verification.
         let _ = roots.add(certificate);
     }
+
+    let env_ca = std::env::var_os("OKF_PG_CA_CERT")
+        .or_else(|| std::env::var_os("PGSSLROOTCERT"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let custom_ca = extra_ca_path.map(Path::to_path_buf).or(env_ca);
+    if let Some(ca_path) = custom_ca {
+        let mut added = 0usize;
+        let iter = CertificateDer::pem_file_iter(&ca_path).with_context(|| {
+            format!(
+                "reading custom PostgreSQL CA certificate bundle {}",
+                ca_path.display()
+            )
+        })?;
+        for cert in iter {
+            let cert = cert.with_context(|| {
+                format!(
+                    "parsing PEM certificate from custom PostgreSQL CA bundle {}",
+                    ca_path.display()
+                )
+            })?;
+            roots
+                .add(cert)
+                .with_context(|| format!("adding CA certificate from {}", ca_path.display()))?;
+            added += 1;
+        }
+        if added == 0 {
+            bail!(
+                "custom PostgreSQL CA bundle {} contained no PEM certificates",
+                ca_path.display()
+            );
+        }
+    }
+
     if roots.is_empty() {
         bail!(
-            "no native root certificates were found to verify the PostgreSQL server certificate; \
-             install the system CA bundle or connect without sslmode=require"
+            "no root certificates were found to verify the PostgreSQL server certificate; \
+             install the system CA bundle, set OKF_PG_CA_CERT / sslrootcert, or connect without sslmode=require"
         );
     }
 

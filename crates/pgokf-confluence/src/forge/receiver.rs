@@ -23,17 +23,18 @@
 //! challenge. A body that declares no media type is judged by its content.
 //! Neither token is ever written to a log or an answer.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::Body;
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use tower_http::timeout::RequestBodyTimeoutLayer;
+use tokio::sync::Semaphore;
 
 use super::event::{Decoded, Delivery, EventKind, decode_delivery};
 use super::fit::{FitVerifier, Invocation, KeySource};
@@ -53,10 +54,12 @@ const INVALID_TOKEN_CHALLENGE: &str =
 /// from Forge.
 const MAX_BODY: usize = 256 * 1024;
 /// How long a sender has to finish a body it has started.
-const BODY_TIMEOUT: Duration = Duration::from_secs(4);
+const BODY_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the sink may take before the delivery is answered 503 so Forge
-/// retries; under Forge's 5-second invocation timeout.
-const SINK_TIMEOUT: Duration = Duration::from_secs(4);
+/// retries; combined with JWKS and body timeouts, stays under Forge's 5s budget.
+const SINK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum deliveries verified/sunk concurrently across all connections.
+const MAX_IN_FLIGHT: usize = 32;
 
 /// The app system token that came with a delivery, for calling Confluence as
 /// the app. It is never shown by `Debug` and must never be logged.
@@ -105,28 +108,42 @@ pub trait EventSink: Send + Sync + 'static {
     fn accept(&self, accepted: Accepted) -> impl Future<Output = Result<(), SinkError>> + Send;
 }
 
-/// The verifier and sink one endpoint serves with.
+/// The verifier, optional space allowlist, concurrency gate, and sink one
+/// endpoint serves with.
 pub struct Receiver<K, S> {
     verifier: FitVerifier<K>,
     sink: S,
+    allowed_space_ids: Option<HashSet<String>>,
+    in_flight: Semaphore,
 }
 
 impl<K: KeySource + 'static, S: EventSink> Receiver<K, S> {
     #[must_use]
     pub fn new(verifier: FitVerifier<K>, sink: S) -> Self {
-        Self { verifier, sink }
+        Self {
+            verifier,
+            sink,
+            allowed_space_ids: None,
+            in_flight: Semaphore::new(MAX_IN_FLIGHT),
+        }
+    }
+
+    /// Restrict accepted events to the specified Confluence space IDs; events
+    /// from any other space are answered `204 No Content` without logging or
+    /// forwarding confidential space metadata.
+    #[must_use]
+    pub fn with_allowed_spaces(mut self, spaces: HashSet<String>) -> Self {
+        if !spaces.is_empty() {
+            self.allowed_space_ids = Some(spaces);
+        }
+        self
     }
 }
 
 /// The routes: [`EVENTS_PATH`] and [`HEALTH_PATH`].
-///
-/// Layers apply only to the routes added before them, so the health route,
-/// added after the body limits, answers even while deliveries are refused.
 pub fn router<K: KeySource + 'static, S: EventSink>(receiver: Arc<Receiver<K, S>>) -> Router {
     Router::new()
         .route(EVENTS_PATH, post(receive::<K, S>))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(RequestBodyTimeoutLayer::new(BODY_TIMEOUT))
         .route(HEALTH_PATH, get(health))
         .fallback(not_found)
         .with_state(receiver)
@@ -135,10 +152,13 @@ pub fn router<K: KeySource + 'static, S: EventSink>(receiver: Arc<Receiver<K, S>
 async fn receive<K: KeySource + 'static, S: EventSink>(
     State(receiver): State<Arc<Receiver<K, S>>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let Some(token) = bearer(&headers) else {
         return unauthorized(CHALLENGE, "missing invocation token");
+    };
+    let Ok(_permit) = receiver.in_flight.try_acquire() else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "receiver overloaded");
     };
     let invocation = match receiver.verifier.verify(token).await {
         Ok(invocation) => invocation,
@@ -154,6 +174,12 @@ async fn receive<K: KeySource + 'static, S: EventSink>(
     if !json_or_undeclared(&headers) {
         return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "deliveries are JSON");
     }
+    let body = match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "delivery body too large"),
+        Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "delivery body timed out"),
+    };
     let delivery = match decode_delivery(&body) {
         Ok(Decoded::Event(delivery)) => *delivery,
         Ok(Decoded::SelfGenerated | Decoded::Unsupported(_)) => {
@@ -164,6 +190,11 @@ async fn receive<K: KeySource + 'static, S: EventSink>(
             return refuse(StatusCode::UNPROCESSABLE_ENTITY, "not a Confluence event");
         }
     };
+    if let Some(allowed) = &receiver.allowed_space_ids
+        && !allowed.contains(delivery.event.page.space_id.as_str())
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let system_token = headers
         .get(SYSTEM_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok())

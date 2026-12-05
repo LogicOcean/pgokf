@@ -237,13 +237,20 @@ fn classify_db(sqlstate: &str, message: &str) -> DomainError {
     }
 }
 
-/// Classify a service failure, logging the full chain first when it will be
-/// hidden behind the generic `internal` message - and only then, so routine
-/// refusals (a missing document, a taken name) do not spam the log.
+/// Classify a service failure, logging the full chain to stderr whenever the
+/// caller receives a generic message pointing at the server log (`Internal`,
+/// `PermissionDenied`, or `Conflict`), while keeping routine client-side
+/// rejections quiet.
 pub fn fail(operation: &str, error: &anyhow::Error) -> DomainError {
     let domain = classify(error);
-    if matches!(domain, DomainError::Internal(_)) {
-        eprintln!("pgokf-mcp: {operation} failed: internal catalog error");
+    match domain {
+        DomainError::Internal(_) | DomainError::PermissionDenied(_) | DomainError::Conflict(_) => {
+            eprintln!(
+                "pgokf-mcp: {operation} failed ({}): {error:#}",
+                domain.code()
+            );
+        }
+        _ => {}
     }
     domain
 }

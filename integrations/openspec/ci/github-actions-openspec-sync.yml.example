@@ -1,0 +1,57 @@
+# Copy to `.github/workflows/openspec-pgokf.yml` in any team repository.
+# - On pull requests: validates OpenSpec specs/changes and verifies workspace
+#   plugin freshness against the shared Azure Container Apps `pgokf-mcp` endpoint.
+# - On pushes to `main`: projects `openspec/` into a dedicated `pgokf` content
+#   bundle so every team agent sees updated specs immediately over MCP.
+name: OpenSpec & pgokf sync
+
+on:
+  pull_request:
+    paths:
+      - 'openspec/**'
+      - 'okf-workspace.lock'
+  push:
+    branches: [main]
+    paths:
+      - 'openspec/**'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSpec CLI
+        run: npm install -g @fission-ai/openspec@2.2.0
+      - name: Validate OpenSpec and check pgokf workspace freshness
+        env:
+          PGOKF_MCP_URL: ${{ vars.PGOKF_MCP_URL }}
+          PGOKF_MCP_TOKEN: ${{ secrets.PGOKF_MCP_READER_TOKEN }}
+        run: |
+          ./integrations/openspec/bin/pgokf-openspec-check \
+            --openspec-dir openspec \
+            --lock-file okf-workspace.lock
+
+  sync-catalog:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSpec CLI and psql
+        run: |
+          npm install -g @fission-ai/openspec@2.2.0
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client jq
+      - name: Sync OpenSpec specs and active changes into pgokf
+        env:
+          OKF_PG_URL: ${{ secrets.PGOKF_WRITER_URL }}
+          OKF_TENANT: ${{ vars.PGOKF_TENANT }}
+        run: |
+          ./integrations/openspec/bin/pgokf-openspec-sync \
+            --openspec-dir openspec \
+            --repo "${GITHUB_REPOSITORY#*/}" \
+            --bundle "openspec-${GITHUB_REPOSITORY#*/}" \
+            --include-archive \
+            --apply

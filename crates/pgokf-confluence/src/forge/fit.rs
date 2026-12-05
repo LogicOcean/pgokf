@@ -10,11 +10,12 @@
 //! claims. Isolated Cloud tokens, whose keys live elsewhere, are refused
 //! rather than half-supported.
 
-use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use jsonwebtoken::jwk::{JwkSet, KeyAlgorithm};
+use jsonwebtoken::jwk::{JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::Url;
 use serde::Deserialize;
@@ -28,11 +29,16 @@ pub const FIT_ISSUER: &str = "forge/invocation-token";
 pub const FORGE_JWKS_URL: &str = "https://forge.cdn.prod.atlassian-dev.net/.well-known/jwks.json";
 /// Clock skew tolerated on `exp`/`nbf`; a FIT lives for about 25 seconds.
 const CLOCK_LEEWAY_SECONDS: u64 = 10;
-/// The shortest gap between two reads of the key set, so a stream of tokens
-/// naming an unknown key cannot turn into a stream of fetches.
+/// The shortest gap between two unknown-kid refreshes, so spoofed unknown
+/// `kid`s cannot turn into a stream of upstream JWKS fetches.
 const JWKS_REFETCH_GAP: Duration = Duration::from_mins(1);
+/// Hard upper bound on how long a cached key set is trusted without refreshing,
+/// so revoked Atlassian signing keys cannot remain valid indefinitely.
+const JWKS_MAX_TTL: Duration = Duration::from_mins(15);
 /// Bound on one key-set read; Forge allows a remote 5 seconds per event.
-const JWKS_TIMEOUT: Duration = Duration::from_secs(3);
+const JWKS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on tracked `jti` replay entries before expired/oldest eviction.
+const MAX_REPLAY_ENTRIES: usize = 10_000;
 /// The largest key set accepted; Atlassian's is a few kilobytes.
 const MAX_JWKS_BYTES: usize = 64 * 1024;
 /// How a Forge app ID begins; a UUID follows.
@@ -108,6 +114,7 @@ impl std::error::Error for FitError {}
 pub struct Trust {
     app_id: String,
     cloud_id: String,
+    environment: Option<String>,
 }
 
 impl Trust {
@@ -125,7 +132,25 @@ impl Trust {
         Ok(Self {
             app_id: app_id.to_owned(),
             cloud_id: cloud_id.to_ascii_lowercase(),
+            environment: None,
         })
+    }
+
+    /// Pin deliveries to a single Forge environment type (`PRODUCTION`,
+    /// `STAGING`, or `DEVELOPMENT`, matched case-insensitively) so dev/staging
+    /// installs on the same site are never accepted by a production receiver.
+    ///
+    /// # Errors
+    /// Returns an error when `environment` is not one of the three Forge
+    /// environment types.
+    pub fn with_environment(mut self, environment: impl Into<String>) -> Result<Self> {
+        let env = environment.into().trim().to_ascii_uppercase();
+        ensure!(
+            matches!(env.as_str(), "PRODUCTION" | "STAGING" | "DEVELOPMENT"),
+            "Forge environment must be PRODUCTION, STAGING, or DEVELOPMENT"
+        );
+        self.environment = Some(env);
+        Ok(self)
     }
 
     #[must_use]
@@ -154,13 +179,15 @@ pub trait KeySource: Send + Sync {
     fn keys_for(&self, kid: &str) -> impl Future<Output = Result<JwkSet, FitError>> + Send;
 }
 
-/// Atlassian's key set over HTTPS, cached and read again only when a token
-/// names a key the cache lacks (a rotation) - never on a timer.
+/// Atlassian's key set over HTTPS, cached up to [`JWKS_MAX_TTL`] with
+/// singleflight refresh and rate-limited unknown-key refetches.
 pub struct ForgeKeys {
     http: reqwest::Client,
     url: Url,
     refetch_gap: Duration,
+    max_ttl: Duration,
     cache: RwLock<Option<CachedKeys>>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 struct CachedKeys {
@@ -191,7 +218,9 @@ impl ForgeKeys {
             http,
             url,
             refetch_gap: JWKS_REFETCH_GAP,
+            max_ttl: JWKS_MAX_TTL,
             cache: RwLock::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -233,29 +262,41 @@ impl ForgeKeys {
 
 impl KeySource for ForgeKeys {
     async fn keys_for(&self, kid: &str) -> Result<JwkSet, FitError> {
-        // Taken and dropped here, before the await below.
-        let cached = {
-            let guard = self.cache.read().ok();
-            guard.and_then(|held| {
-                held.as_ref().map(|cached| {
-                    let known = cached.keys.find(kid).is_some();
-                    let fresh = cached.read_at.elapsed() < self.refetch_gap;
-                    (cached.keys.clone(), known, fresh)
-                })
+        let fast_hit = self.cache.read().ok().and_then(|held| {
+            held.as_ref().and_then(|cached| {
+                let age = cached.read_at.elapsed();
+                if age < self.max_ttl && cached.keys.find(kid).is_some() {
+                    Some(cached.keys.clone())
+                } else {
+                    None
+                }
             })
-        };
-        match cached {
-            Some((keys, true, _)) => return Ok(keys),
+        });
+        if let Some(keys) = fast_hit {
+            return Ok(keys);
+        }
+
+        // Singleflight refresh: only one task fetches JWKS at a time.
+        let _guard = self.refresh_lock.lock().await;
+        if let Some((keys, known, age)) = self.cache.read().ok().and_then(|held| {
+            held.as_ref().map(|cached| {
+                let age = cached.read_at.elapsed();
+                let known = cached.keys.find(kid).is_some();
+                (cached.keys.clone(), known, age)
+            })
+        }) {
+            if known && age < self.max_ttl {
+                return Ok(keys);
+            }
             // The key may have been published since the last read, which the
             // gap holds back: the delivery is retried once a read is allowed,
             // rather than refused for good.
-            Some((_, false, true)) => {
+            if !known && age < self.refetch_gap {
                 return Err(FitError::KeysUnavailable(format!(
                     "key {kid} is not among the keys read less than {} seconds ago",
                     self.refetch_gap.as_secs()
                 )));
             }
-            _ => {}
         }
         let keys = self.fetch().await?;
         if let Ok(mut held) = self.cache.write() {
@@ -268,16 +309,47 @@ impl KeySource for ForgeKeys {
     }
 }
 
-/// Verifies FITs against a key source and the deployment's [`Trust`].
+/// Verifies FITs against a key source, the deployment's [`Trust`], and a
+/// bounded `jti` replay cache.
 pub struct FitVerifier<K> {
     trust: Trust,
     keys: K,
+    seen_jtis: Mutex<HashMap<String, u64>>,
 }
 
 impl<K: KeySource> FitVerifier<K> {
     #[must_use]
     pub fn new(trust: Trust, keys: K) -> Self {
-        Self { trust, keys }
+        Self {
+            trust,
+            keys,
+            seen_jtis: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn record_jti(&self, jti: &str, exp: u64) -> Result<(), FitError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let deadline = exp.saturating_add(CLOCK_LEEWAY_SECONDS);
+        let mut guard = self
+            .seen_jtis
+            .lock()
+            .map_err(|_| FitError::KeysUnavailable("replay cache unavailable".into()))?;
+        guard.retain(|_, &mut expiry| expiry >= now);
+        if guard.contains_key(jti) {
+            return Err(FitError::Rejected("replayed invocation token".into()));
+        }
+        if guard.len() >= MAX_REPLAY_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, expiry)| **expiry)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(jti.to_owned(), deadline);
+        Ok(())
     }
 
     /// Verify one bearer token.
@@ -306,6 +378,16 @@ impl<K: KeySource> FitVerifier<K> {
         {
             return Err(FitError::Rejected(format!("key {kid} is not an RS256 key")));
         }
+        if jwk
+            .common
+            .public_key_use
+            .as_ref()
+            .is_some_and(|u| *u != PublicKeyUse::Signature)
+        {
+            return Err(FitError::Rejected(format!(
+                "key {kid} is not a signature key"
+            )));
+        }
         let key = DecodingKey::from_jwk(jwk)
             .map_err(|error| FitError::Rejected(format!("key {kid} is not usable: {error}")))?;
         let mut validation = Validation::new(Algorithm::RS256);
@@ -321,6 +403,10 @@ impl<K: KeySource> FitVerifier<K> {
         let claims = decode::<Claims>(token, &key, &validation)
             .map_err(|error| FitError::Rejected(error.to_string()))?
             .claims;
+        self.validate_claims(claims)
+    }
+
+    fn validate_claims(&self, claims: Claims) -> Result<Invocation, FitError> {
         if claims.ic_label.is_some() {
             return Err(FitError::IsolatedCloud);
         }
@@ -350,10 +436,37 @@ impl<K: KeySource> FitVerifier<K> {
         if !only_this_site {
             return Err(FitError::WrongSite);
         }
+        if let Some(expected_env) = &self.trust.environment {
+            let actual_env = claims
+                .app
+                .environment
+                .as_ref()
+                .and_then(|env| env.kind.as_deref())
+                .unwrap_or("");
+            if !actual_env.eq_ignore_ascii_case(expected_env) {
+                return Err(FitError::Rejected(format!(
+                    "invocation token environment {actual_env:?} does not match configured \
+                     environment {expected_env}"
+                )));
+            }
+        }
         let api_base_url = Url::parse(&claims.app.api_base_url)
             .ok()
-            .filter(|url| url.scheme() == "https")
-            .ok_or_else(|| FitError::Rejected("the app's API base URL is not HTTPS".into()))?;
+            .filter(|url| {
+                url.scheme() == "https"
+                    && url.port().is_none()
+                    && url
+                        .host_str()
+                        .is_some_and(|host| host.eq_ignore_ascii_case("api.atlassian.com"))
+            })
+            .ok_or_else(|| {
+                FitError::Rejected(
+                    "the app's API base URL must be https://api.atlassian.com".into(),
+                )
+            })?;
+        if let Some(jti) = claims.jti.as_deref().filter(|s| !s.is_empty()) {
+            self.record_jti(jti, claims.exp)?;
+        }
         Ok(Invocation {
             installation_id: claims.app.installation_id,
             api_base_url,
@@ -367,6 +480,8 @@ struct Claims {
     context: Option<SiteContext>,
     #[serde(rename = "icLabel")]
     ic_label: Option<String>,
+    exp: u64,
+    jti: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,7 +490,14 @@ struct AppClaims {
     id: String,
     installation_id: String,
     api_base_url: String,
+    environment: Option<EnvironmentClaims>,
     installation: Option<Installation>,
+}
+
+#[derive(Deserialize)]
+struct EnvironmentClaims {
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -468,6 +590,8 @@ pub(crate) mod testing {
 
     /// The claims of a FIT delivered with an event, shaped as documented.
     pub fn claims() -> Value {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static JTI: AtomicU64 = AtomicU64::new(1);
         let now = now();
         json!({
             "app": {
@@ -491,7 +615,7 @@ pub(crate) mod testing {
             "iat": now,
             "nbf": now,
             "exp": now + 25,
-            "jti": "d8a496253ec8c18a54631e4c82cbedd5d0ae8570"
+            "jti": format!("{:040x}", JTI.fetch_add(1, Ordering::Relaxed))
         })
     }
 

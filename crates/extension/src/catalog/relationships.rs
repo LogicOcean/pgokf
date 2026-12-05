@@ -1024,12 +1024,12 @@ pub(crate) fn activate_staged(
     bundle_id: i64,
     catalog_generation: i64,
 ) -> Result<bool, CatalogError> {
-    let had_coverage = Spi::get_one_with_args::<i64>(
+    let had_coverage = crate::catalog::spi_read::get_one_opt_with_args::<i64>(
         "SELECT count(*) FROM pgokf.relationship_publication
          WHERE source_bundle_id = $1 AND state = 'active'",
         &[bundle_id.into()],
-    )
-    .map_err(|error| spi_error("failed to count active relationship publications", &error))?
+        "failed to count active relationship publications",
+    )?
     .unwrap_or(0)
         > 0;
 
@@ -2245,15 +2245,15 @@ fn relationship_neighbors_impl(
 
     // The seed must exist in an active bundle; otherwise the traversal is
     // empty (mirroring concept_neighbors' unknown-seed behavior).
-    let seed_exists = Spi::get_one_with_args::<bool>(
+    let seed_exists = crate::catalog::spi_read::get_one_opt_with_args::<bool>(
         "SELECT EXISTS (
              SELECT 1 FROM pgokf.concepts c
              JOIN pgokf.bundles b ON b.id = c.bundle_id
                                 AND b.enabled AND b.retired_at IS NULL
              WHERE c.bundle_id = $1 AND c.id = $2)",
         &[start_bundle_id.into(), start_concept_id.into()],
-    )
-    .map_err(|error| spi_error("failed to resolve traversal seed", &error))?
+        "failed to resolve traversal seed",
+    )?
     .unwrap_or(false);
     if !seed_exists {
         return Ok(Vec::new());

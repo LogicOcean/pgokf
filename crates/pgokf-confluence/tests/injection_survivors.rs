@@ -224,3 +224,35 @@ fn carriage_returns_in_fenced_bodies_stay_literal_in_flat_contexts() {
     assert!(html.is_empty(), "{html:?}");
     assert!(parsed(&document).body_text.contains("alert(1)"));
 }
+
+#[test]
+fn non_li_list_children_cannot_break_out_of_fenced_code_blocks() {
+    let cases = [
+        "<ul><pre>safe\n&lt;script&gt;alert(1)&lt;/script&gt;</pre></ul>",
+        "<ul><pre>safe\n[click](javascript:alert(1))</pre></ul>",
+        "<ul><pre>safe\n[policy](../approved/policy.md)</pre></ul>",
+        "<ol><ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[safe\n<script>alert(1)</script>]]></ac:plain-text-body></ac:structured-macro></ol>",
+    ];
+    for storage in cases {
+        let document = convert_one(storage);
+        let (html, destinations) = live_markdown(text(&document));
+        assert!(
+            html.is_empty(),
+            "non-li list child broke out as raw HTML for `{storage}`: {html:?}\n{}",
+            text(&document)
+        );
+        for destination in &destinations {
+            assert!(
+                destination.starts_with("https://"),
+                "unexpected live destination `{destination}` for `{storage}`\n{}",
+                text(&document)
+            );
+        }
+        let concept = parsed(&document);
+        assert!(
+            concept.links.iter().all(|link| link.is_external),
+            "forged internal graph edge survived for `{storage}`: {:?}",
+            concept.links
+        );
+    }
+}

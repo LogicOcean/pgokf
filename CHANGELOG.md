@@ -10,6 +10,92 @@ are defined in [docs/api-stability.md](docs/api-stability.md).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
+An enterprise hardening and integration release across the extension runtime,
+every companion, Azure Container Apps SSO deployment, and OpenSpec workflows.
+The catalog schema is unchanged - no SQL object or data differs from 0.7.0 -
+so the receipt-only `pgokf--0.7.0--0.8.0.sql` edge carries an installed 0.7.0
+catalog to 0.8.0 through an ordinary `ALTER EXTENSION pgokf UPDATE`, and the
+committed `pgokf--0.8.0.sql` install script is the 0.7.0 one regenerated under
+the new version.
+
+### Added
+
+- **Azure Container Apps + Microsoft Entra ID SSO deployment pack**
+  (`deploy/azure-container-apps/`): production YAML templates and runbook for
+  `pgokf-web`, `pgokf-mcp`, and `pgokf-embed` with Envoy proxy trust, OIDC
+  `sub` claim identity, shared HMAC cursor keys, Azure OpenAI embeddings, and
+  private PostgreSQL TLS + custom CA bundles.
+- **OpenSpec integration** (`openspec/config.yaml`, `integrations/openspec/`):
+  `pgokf-openspec-sync` and `pgokf-openspec-check` scripts, an Agent Skill
+  (`openspec-pgokf-workflow`), GitHub Actions CI template, and configuration
+  templates to sync approved OpenSpec artifacts into `pgokf`.
+- **Enterprise connectivity & embeddings:** `pgokf-pgconn` adds default TCP
+  keepalives (30s idle / 10s interval / 3 retries), custom enterprise CA bundle
+  support (`sslrootcert`, `OKF_PG_CA_CERT`, `PGSSLROOTCERT`) for both single
+  connections and `Pool`, and transaction-local `set_tenant_local`.
+  `pgokf-companion` and `pgokf-embed` add Azure OpenAI embeddings URL and
+  `api-key` authentication, optional Matryoshka `--dimensions`, HTTP timeouts,
+  redirect blocking, and exponential backoff.
+- **Unauthenticated liveness probe on `pgokf-web`:** `GET /healthz` runs
+  outside authentication middleware and probes catalog connectivity.
+- **`pgokf-mcp` `--cursor-key` (`OKF_MCP_CURSOR_KEY`)** CLI flag and env-file
+  resolution plus HMAC-derived opaque principal tags for multi-replica HTTP
+  deployments.
+- **`pgokf-confluence-events` hardening controls:** `--forge-environment`
+  (`FORGE_ENVIRONMENT`, defaulting to `PRODUCTION`) and `--allowed-space-ids`
+  (`CONFLUENCE_ALLOWED_SPACE_IDS`).
+
+### Security
+
+- **Dependency advisories cleared:** updated `parquet` / `arrow-*` to `59.3.3`
+  (RUSTSEC-2026-0595), `ammonia` to `4.2.6`, and `pin-project-lite` to
+  `0.2.19`.
+- **Parser & sync safety (`okf-parser`, `okf-sync`):** bounded YAML frontmatter
+  deserialization (`YamlBudget`), NUL-byte rejection, TOCTOU-checked bounded
+  hashing, and excluded-directory pruning.
+- **Web UI & Auth (`pgokf-web`):** rightmost-hop client IP extraction under
+  `OKF_WEB_AUTH_TRUSTED_PROXY=any` (Azure Container Apps Envoy), oldest-eviction
+  login throttling, `spawn_blocking` + permit-gated Argon2id verification,
+  `--oidc-subject-claims=sub` default, streaming bounded bodies, IMDS/link-local
+  SSRF blocking, automatic `Secure` cookies for `https://` OIDC callbacks,
+  scheme/`X-Forwarded-Proto` `same_origin` checks, authentication moved inside
+  concurrency and timeout layers, locked optimistic `expected_hash` (`409`) and
+  four-eyes self-approval guard (`403`) on concept review, locked upload
+  overwrites with skill-package protection, and producer redirect/credential
+  safeguards.
+- **Confluence Forge receiver (`pgokf-confluence`):** 15-minute JWKS TTL with
+  singleflight refresh, bounded `jti` replay cache, `PublicKeyUse::Signature`
+  check, `https://api.atlassian.com` base URL pinning, authentication and
+  in-flight concurrency gating before body buffering, and least-privilege
+  default Forge manifest (`appSystemToken: enabled: false`).
+- **MCP & workspace (`pgokf-mcp`, `pgokf-workspace`):** tenant-scoped bundle
+  advisory locks, root-level and case-insensitive `SKILL.md` write guards,
+  document path traversal rejection, bounded concurrent plugin builds
+  (`MAX_CONCURRENT_BUILDS`), typed `DomainError` validation, audit logging on
+  resource/tool calls, stderr error logging for hidden server failures,
+  Markdown/HTML comment escaping, and safe `okf.sh` URL encoding.
+- **Backup & restore scripts (`packaging/docker/bin/pgokf-{backup,restore}`):**
+  `umask 077`, `pg_restore --list` verification before checksum publication,
+  safe `pg_terminate_backend` quoting, and `psql -v ON_ERROR_STOP=1`.
+
+### Fixed
+
+- **Extension runtime (`pgokf`):** migrated pure-`SELECT` SPI reads to
+  read-only `spi_read::get_one_opt*` helpers, guarded access-audit writes on
+  read-only standbys (`pg_is_in_recovery()`), isolated tenant freshness
+  queries, deferred `ts_headline` evaluation after `LIMIT`, added schema-qualified
+  `pgvector` CTE queries and `WHERE dim = {dim}` partial HNSW indexes with
+  finite/non-zero vector checks.
+- **Embedder & ingester (`pgokf-embed`, `pgokf-ingest`):** policy alignment
+  fail-fast against catalog config, active-bundle keyset pagination,
+  poison-pill batch bisection, blank `AWS_*` env handling, `PackageIndex` skill
+  preservation, and ETag/size/mtime caching.
+- **Workspace freshness (`pgokf-workspace`):** fixed false-negative freshness
+  drift checks on fresh builds, added savepoints around skill/resource reads,
+  incremental `MAX_CONTENT_BYTES` bounds, and staging temp cleanup.
+
 ## [0.7.0] - 2026-11-20
 
 A companion release: one pooled connection lifecycle shared by the

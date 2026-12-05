@@ -155,9 +155,13 @@ impl Document {
         // remove would move an unrelated field to where this one was.
         let previous = match self.frontmatter.shift_remove("verified") {
             None | Some(Value::Null) => {
-                // A `superseded_verifications` of the wrong shape would be a
-                // trail a contributor wrote; normalize it either way.
-                self.list_mut("superseded_verifications");
+                // Only normalize `superseded_verifications` if the document
+                // already declared it (for example a contributor writing a
+                // bogus non-sequence trail); do not pollute clean documents
+                // with an empty list.
+                if self.frontmatter.contains_key("superseded_verifications") {
+                    self.list_mut("superseded_verifications");
+                }
                 return 0;
             }
             Some(Value::Sequence(events)) => events,
@@ -185,22 +189,53 @@ impl Document {
         count
     }
 
-    /// Carry the verification record of the stored version into this
-    /// (edited) version: the live `verified` events, so an editor who
-    /// removed the block cannot make them vanish (they are set aside next,
-    /// visibly), and the already set-aside ones, so the trail survives a
-    /// full-document edit.
+    /// Carry the verification and review records of the stored version into
+    /// this (edited) version: live `verified` events (in any OKF shape: list,
+    /// single mapping, or scalar) so an editor who removed the block cannot
+    /// make them vanish, the authoritative `superseded_verifications` trail
+    /// (replacing any contributor-fabricated trail), and any `reviews` history.
     pub fn inherit_verifications(&mut self, stored: &Document) {
-        for key in ["verified", "superseded_verifications"] {
-            let Some(Value::Sequence(previous)) = stored.frontmatter.get(key) else {
-                continue;
+        // Live verified events from `stored` (any shape) merge into `self`'s
+        // `verified` list so `quarantine_verifications` sets all of them aside.
+        let stored_verified: Vec<Value> = match stored.frontmatter.get("verified") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Sequence(events)) => events.clone(),
+            Some(one) => vec![one.clone()],
+        };
+        if !stored_verified.is_empty() {
+            // Normalize `self`'s existing `verified` (possibly a single mapping
+            // or scalar) into a sequence before appending `stored`'s events.
+            let mut combined: Vec<Value> = match self.frontmatter.shift_remove("verified") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Sequence(events)) => events,
+                Some(one) => vec![one],
             };
-            let mine = self.list_mut(key);
-            for event in previous {
-                if !mine.contains(event) {
-                    mine.push(event.clone());
+            for event in stored_verified {
+                if !combined.contains(&event) {
+                    combined.push(event);
                 }
             }
+            self.set("verified", Value::Sequence(combined));
+        }
+
+        // Replace `superseded_verifications` authoritatively from `stored` so
+        // an editor cannot forge or erase the prior audit trail.
+        match stored.frontmatter.get("superseded_verifications") {
+            Some(Value::Sequence(previous)) => {
+                self.set(
+                    "superseded_verifications",
+                    Value::Sequence(previous.clone()),
+                );
+            }
+            _ => {
+                self.frontmatter.shift_remove("superseded_verifications");
+            }
+        }
+
+        // Preserve `stored`'s `reviews` history so an editor cannot erase
+        // `sent-back` review notes.
+        if let Some(Value::Sequence(previous_reviews)) = stored.frontmatter.get("reviews") {
+            self.set("reviews", Value::Sequence(previous_reviews.clone()));
         }
     }
 
@@ -221,7 +256,7 @@ impl Document {
     /// may not file its own output as a person's.
     pub fn contribute_new(&mut self, actor: &str, at: &str) -> Result<usize, String> {
         let by_a_person = actor.starts_with("human:");
-        for key in ["generated", "author"] {
+        for key in ["generated", "generated_by", "author"] {
             if let Some(claimed) = self.actor_of(key)
                 && claimed.starts_with("human:")
                 && claimed != actor
@@ -232,6 +267,20 @@ impl Document {
                      a contribution may name the pipeline or agent that produced it, never a \
                      person who did not"
                 ));
+            }
+        }
+        // Normalize flat `generated_by` / `generated_at` shorthands when
+        // `generated` is absent, or strip conflicting `generated_by` if an
+        // agent tried to bypass `generated` (the DB projection checks
+        // `generated_by` before `generated`).
+        if !by_a_person && self.frontmatter.contains_key("generated_by") {
+            let claimed = self.actor_of("generated_by");
+            self.frontmatter.shift_remove("generated_by");
+            self.frontmatter.shift_remove("generated_at");
+            if let Some(claimed) = claimed
+                && !self.frontmatter.contains_key("generated")
+            {
+                self.set("generated", event(&claimed, at, None));
             }
         }
         self.stamp_origin(actor, at);
@@ -266,22 +315,45 @@ impl Document {
             self.inherit_verifications(stored);
         }
         let set_aside = self.quarantine_verifications(actor, at, "edited");
+        // Strip flat `generated_by` / `generated_at` shorthands so they cannot
+        // take precedence over the authoritative `generated` event we stamp
+        // below (`provenance.rs` reads `generated_by` before `generated`).
+        self.frontmatter.shift_remove("generated_by");
+        self.frontmatter.shift_remove("generated_at");
+        // A non-human actor (e.g. an MCP agent) may not forge a new `human:`
+        // `author` claim during an edit; keep the stored author if present or
+        // attribute to `actor`.
+        if !actor.starts_with("human:")
+            && let Some(claimed_author) = self.actor_of("author")
+            && claimed_author.starts_with("human:")
+        {
+            let stored_author = stored.and_then(|s| s.actor_of("author"));
+            if stored_author.as_deref() != Some(claimed_author.as_str()) {
+                match stored_author {
+                    Some(existing) => self.set("author", Value::String(existing)),
+                    None => self.set("author", Value::String(actor.to_owned())),
+                }
+            }
+        }
         self.set("generated", event(actor, at, None));
         set_aside
     }
 
-    /// Whether a `human:` actor has verified the document.
+    /// Whether a `human:` actor has verified the document (handling list,
+    /// single-event mapping, or bare-actor scalar shapes identically to the
+    /// catalog's provenance projection).
+    #[must_use]
     pub fn has_human_verification(&self) -> bool {
-        self.frontmatter
-            .get("verified")
-            .and_then(Value::as_sequence)
-            .is_some_and(|events| {
-                events.iter().any(|e| {
-                    e.get("by")
-                        .and_then(Value::as_str)
-                        .is_some_and(|by| by.starts_with("human:"))
-                })
-            })
+        let is_human = |v: &Value| {
+            v.as_str()
+                .or_else(|| v.get("by").and_then(Value::as_str))
+                .is_some_and(|by| by.trim().starts_with("human:"))
+        };
+        match self.frontmatter.get("verified") {
+            Some(Value::Sequence(events)) => events.iter().any(is_human),
+            Some(one @ (Value::Mapping(_) | Value::String(_))) => is_human(one),
+            _ => false,
+        }
     }
 }
 
@@ -605,5 +677,37 @@ mod tests {
         assert_eq!(iso_from_unix(1_788_796_800), "2026-09-07T16:00:00Z");
         assert_eq!(iso_from_unix(951_782_400), "2000-02-29T00:00:00Z");
         assert!(now_iso().ends_with('Z'));
+    }
+
+    #[test]
+    fn agent_cannot_forge_human_provenance_via_generated_by_or_edit_author() {
+        let mut new_doc =
+            Document::parse("---\ntype: Runbook\ntitle: F\ngenerated_by: human:alice\n---\nx\n")
+                .expect("parses");
+        assert!(
+            new_doc
+                .contribute_new("agent:pgokf-mcp", "2026-09-09T00:00:00Z")
+                .is_err()
+        );
+
+        let stored = Document::parse(
+            "---\ntype: Runbook\ntitle: F\nverified:\n  by: human:alice\nreviews:\n  - by: human:alice\n    outcome: sent-back\n---\nx\n",
+        )
+        .expect("parses");
+        assert!(stored.has_human_verification());
+
+        let mut edit = Document::parse(
+            "---\ntype: Runbook\ntitle: F\ngenerated_by: human:alice\nauthor: human:alice\n---\ny\n",
+        )
+        .expect("parses");
+        let set_aside =
+            edit.contribute_edit("agent:pgokf-mcp", "2026-09-09T00:00:00Z", Some(&stored));
+        assert_eq!(
+            set_aside, 1,
+            "single-mapping stored verified must be carried over"
+        );
+        assert!(edit.frontmatter.get("generated_by").is_none());
+        assert_eq!(edit.actor_of("author").as_deref(), Some("agent:pgokf-mcp"));
+        assert!(edit.frontmatter.get("reviews").is_some());
     }
 }

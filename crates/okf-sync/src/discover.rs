@@ -10,7 +10,7 @@ use std::{
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use walkdir::WalkDir;
 
-use crate::{FileClass, PackageIndex, SyncConfig, SyncError, hash::hash_file};
+use crate::{FileClass, PackageIndex, SyncConfig, SyncError, hash::hash_file_bounded};
 
 /// Content and filesystem attributes captured for one discovered file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,7 +113,11 @@ pub fn discover(config: &SyncConfig) -> Result<Snapshot, SyncError> {
     let mut files = BTreeMap::new();
     let mut total_bytes: u64 = 0;
 
-    for entry in WalkDir::new(&config.root).follow_links(false) {
+    for entry in WalkDir::new(&config.root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| should_descend(entry, &config.root, &excludes))
+    {
         let entry = entry.map_err(|source| SyncError::Walk {
             path: config.root.clone(),
             source,
@@ -169,7 +173,11 @@ fn locate_packages(
     // package's resource directory is that package's resource, and deciding
     // that needs the enclosing packages known first.
     let mut manifests: Vec<String> = Vec::new();
-    for entry in WalkDir::new(&config.root).follow_links(false) {
+    for entry in WalkDir::new(&config.root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| should_descend(entry, &config.root, excludes))
+    {
         let entry = entry.map_err(|source| SyncError::Walk {
             path: config.root.clone(),
             source,
@@ -188,6 +196,22 @@ fn locate_packages(
     Ok(PackageIndex::from_paths(
         manifests.iter().map(String::as_str),
     ))
+}
+
+/// Prune directory subtrees when every descendant path under `dir` is excluded
+/// (for example `.git/**` or `**/node_modules/**`), avoiding walking huge
+/// excluded trees twice while preserving single-level patterns like `drafts/*`.
+fn should_descend(entry: &walkdir::DirEntry, root: &Path, excludes: &GlobSet) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return true;
+    }
+    let Ok(relative) = entry.path().strip_prefix(root) else {
+        return true;
+    };
+    let normalized = normalized_relative_path(relative);
+    !(excludes.is_match(normalized.join("__okf_p1"))
+        && excludes.is_match(normalized.join("__okf_p1/__okf_p2"))
+        && excludes.is_match(normalized.join("__okf_p1/__okf_p2.md")))
 }
 
 /// The scan's selection rules: globs plus the packages of this snapshot.
@@ -278,7 +302,7 @@ fn read_candidate_file(
     config: &SyncConfig,
     class: FileClass,
 ) -> Result<FileMetadata, SyncError> {
-    let metadata = fs::metadata(absolute).map_err(|source| SyncError::Metadata {
+    let metadata = fs::symlink_metadata(absolute).map_err(|source| SyncError::Metadata {
         path: absolute.to_path_buf(),
         source,
     })?;
@@ -291,10 +315,11 @@ fn read_candidate_file(
             limit_bytes: limit,
         });
     }
+    let (hash, size_bytes) = hash_file_bounded(absolute, config.max_file_bytes)?;
     Ok(FileMetadata {
         path: path.to_path_buf(),
-        hash: hash_file(absolute)?,
-        size_bytes: metadata.len(),
+        hash,
+        size_bytes,
         modified_at: metadata.modified().ok(),
         class,
     })

@@ -192,11 +192,11 @@ fn select_bundle_path(bundle_id: i64) -> Result<Option<String>, CatalogError> {
 /// The bundle's current catalog generation (post-mutation, under the advisory
 /// lock), for the outbox event a state mutation commits.
 fn catalog_generation_of(bundle_id: i64) -> Result<i64, CatalogError> {
-    Spi::get_one_with_args::<i64>(
+    crate::catalog::spi_read::get_one_opt_with_args::<i64>(
         "SELECT catalog_generation FROM pgokf.bundles WHERE id = $1",
         &[bundle_id.into()],
-    )
-    .map_err(|error| spi_error("failed to read bundle catalog generation", &error))?
+        "failed to read bundle catalog generation",
+    )?
     .ok_or_else(|| unknown_bundle_error(bundle_id))
 }
 
@@ -580,7 +580,10 @@ fn purge_retired_impl(older_than: Interval) -> Result<i64, CatalogError> {
     // stop working unnoticed.
     security::enforce_active_tenant()?;
     let retention_days = crate::catalog::config::sync_log_retention_days()?;
-    let candidates = select_purgeable_bundles(older_than)?;
+    let mut candidates = select_purgeable_bundles(older_than)?;
+    // Acquire advisory locks in deterministic lock-key order to prevent
+    // deadlocks when concurrent transactions purge overlapping bundle paths.
+    candidates.sort_by_key(|(id, path)| (advisory_lock_key(path), *id));
 
     let mut purged: i64 = 0;
     for (bundle_id, stored_path) in candidates {

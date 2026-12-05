@@ -81,15 +81,15 @@ struct PinnedBundle {
     catalog_generation: Option<i64>,
 }
 
-/// One lockfile entry's build-time evidence: what the catalog reported for
-/// that file's concept when the plugin was built. Only entries whose
-/// lockfile records a freshness state play a part; entries from before the
-/// freshness surface carry none.
+/// One lockfile entry's identity and optional build-time evidence: every
+/// shipped `(bundle_id, concept_id)` entry participates in live concept-scope
+/// freshness checks, while build-time staleness checks inspect `state` when
+/// the lockfile recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PinnedEntry {
     bundle_id: i64,
     concept_id: String,
-    state: String,
+    state: Option<String>,
     reasons: Vec<String>,
 }
 
@@ -158,19 +158,20 @@ fn parse_lock(content: &str) -> Result<(Option<String>, Vec<PinnedBundle>, Vec<P
         .into_iter()
         .flatten()
     {
-        let (Some(bundle_id), Some(concept_id), Some(state)) = (
+        let (Some(bundle_id), Some(concept_id)) = (
             entry.get("bundle_id").and_then(serde_json::Value::as_i64),
             entry.get("concept_id").and_then(serde_json::Value::as_str),
-            entry
-                .pointer("/freshness/state")
-                .and_then(serde_json::Value::as_str),
         ) else {
             continue;
         };
+        let state = entry
+            .pointer("/freshness/state")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         entries.push(PinnedEntry {
             bundle_id,
             concept_id: concept_id.to_owned(),
-            state: state.to_owned(),
+            state,
             reasons: entry
                 .pointer("/freshness/reasons")
                 .and_then(serde_json::Value::as_array)
@@ -373,12 +374,15 @@ fn compare_bundle(
     // not clear it - the state predates the build - so the artifact stays
     // stale until it is rebuilt from reconciled content.
     for entry in entries {
-        if entry.state != "fresh" && entry.state != "unknown" {
+        if let Some(state) = entry.state.as_deref()
+            && state != "fresh"
+            && state != "unknown"
+        {
             drift.push(format!(
                 "concept {} was already {} when the plugin was built{}; rebuild to pick up the \
                  reconciled content",
                 entry.concept_id,
-                entry.state,
+                state,
                 if entry.reasons.is_empty() {
                     String::new()
                 } else {
@@ -489,7 +493,7 @@ mod tests {
         PinnedEntry {
             bundle_id: 1,
             concept_id: id.to_owned(),
-            state: state.to_owned(),
+            state: Some(state.to_owned()),
             reasons: vec!["dependency_changed".to_owned()],
         }
     }
@@ -542,12 +546,33 @@ mod tests {
         // Act
         let (_, _, entries) = parse_lock(lock).expect("a lockfile");
 
-        // Assert: entries without a recorded state carry no evidence.
-        assert_eq!(entries.len(), 2);
+        // Assert: all shipped entries are retained (so live concept-scope
+        // overrides are checked even for normal fresh/legacy builds), while
+        // entries without build-time freshness record `state: None`.
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].concept_id, "seed");
-        assert_eq!(entries[0].state, "stale");
+        assert_eq!(entries[0].state.as_deref(), Some("stale"));
         assert_eq!(entries[0].reasons, ["dependency_changed"]);
-        assert_eq!(entries[1].state, "fresh");
+        assert_eq!(entries[1].state.as_deref(), Some("fresh"));
+        assert_eq!(entries[2].concept_id, "legacy");
+        assert_eq!(entries[2].state, None);
+    }
+
+    #[test]
+    fn a_live_scope_stale_after_a_normal_fresh_build_marks_the_artifact_stale() {
+        // Normal fresh builds omit `/freshness` on lockfile entries; a later
+        // concept-scope invalidation must still mark the artifact stale.
+        let shipped = PinnedEntry {
+            bundle_id: 1,
+            concept_id: "docs/guide".to_owned(),
+            state: None,
+            reasons: Vec::new(),
+        };
+        let scopes: LiveScopes = [stale_scope("docs/guide")].into_iter().collect();
+
+        let check = compare_bundle(&pinned(1), Some(&live(Some("fresh"))), &[&shipped], &scopes);
+        assert_eq!(check.status, PluginStatus::Stale);
+        assert!(check.reasons[0].contains("docs/guide is now stale"));
     }
 
     #[test]

@@ -1,0 +1,57 @@
+# Copy outside the repository and replace every <...> placeholder.
+# Runs `pgokf-embed --watch` continuously to backfill concept embeddings with
+# Azure OpenAI (or any OpenAI-compatible embeddings server).
+# Apply with:
+#   az containerapp create -g <resource-group> -n pgokf-embed --yaml pgokf-embed.yaml
+location: <azure-region>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>: {}
+properties:
+  environmentId: /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.App/managedEnvironments/<environment-name>
+  configuration:
+    activeRevisionsMode: Single
+    registries:
+      - server: <registry-name>.azurecr.io
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+    secrets:
+      - name: pg-writer-url
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-writer-url
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+      - name: embed-api-key
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-embed-api-key
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+  template:
+    containers:
+      - name: pgokf-embed
+        image: <registry-name>.azurecr.io/pgokf-companions@sha256:<image-digest>
+        command:
+          - pgokf-embed
+        args:
+          - --watch
+          - --interval
+          - '30'
+        env:
+          - name: OKF_PG_TLS
+            value: 'true'
+          # Azure OpenAI deployment embeddings endpoint (uses `api-key` header automatically).
+          - name: OKF_EMBED_ENDPOINT
+            value: https://<aoai-resource>.openai.azure.com/openai/deployments/<deployment>/embeddings?api-version=2024-06-01
+          # Must match `pgokf.get_config() ->> 'embedding_model'`.
+          - name: OKF_EMBED_MODEL
+            value: <deployment>
+          # Optional: pass Matryoshka dimensions matching `embedding_dim` (e.g. 1536).
+          - name: OKF_EMBED_DIMENSIONS
+            value: '1536'
+          - name: OKF_PG_URL
+            secretRef: pg-writer-url
+          - name: OKF_EMBED_API_KEY
+            secretRef: embed-api-key
+        resources:
+          cpu: 0.25
+          memory: 512Mi
+    scale:
+      # Single active watcher avoids redundant embedding API calls.
+      minReplicas: 1
+      maxReplicas: 1

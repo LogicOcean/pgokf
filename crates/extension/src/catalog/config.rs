@@ -239,8 +239,13 @@ fn validate_exclude_patterns(patterns: &[String]) -> Result<(), CatalogError> {
     Ok(())
 }
 
+/// Hard upper bound on retention windows (100 years). Larger values cause
+/// `now() - make_interval(days => N)` to underflow `PostgreSQL`'s `timestamptz`
+/// floor (`4713 BC`) and brick every subsequent sync and audited read.
+const MAX_RETENTION_DAYS: i64 = 36_500;
+
 /// Validate a non-negative retention-days value under `key_name`: it must be
-/// `>= 0` and representable as the `integer` column that stores it.
+/// `0..=36_500` so `make_interval(days => ...)` can never underflow `timestamptz`.
 ///
 /// Shared by `sync_log_retention_days` and `history_retention_days` so both keys
 /// enforce the identical domain while carrying their own name in the error text.
@@ -248,6 +253,12 @@ fn validate_nonneg_days(days: i64, key_name: &str) -> Result<i32, CatalogError> 
     if days < 0 {
         return Err(CatalogError::invalid_parameter(
             format!("{key_name} must be greater than or equal to 0"),
+            Path::new(""),
+        ));
+    }
+    if days > MAX_RETENTION_DAYS {
+        return Err(CatalogError::invalid_parameter(
+            format!("{key_name} must be at most {MAX_RETENTION_DAYS} days, got {days}"),
             Path::new(""),
         ));
     }
@@ -271,6 +282,12 @@ fn validate_text_search_config_name(name: &str) -> Result<(), CatalogError> {
     if name.trim().is_empty() {
         return Err(CatalogError::invalid_parameter(
             "default_text_search_config must not be empty",
+            Path::new(""),
+        ));
+    }
+    if name.matches('.').count() > 1 {
+        return Err(CatalogError::invalid_parameter(
+            format!("default_text_search_config must be `config` or `schema.config`, got {name}"),
             Path::new(""),
         ));
     }
@@ -620,9 +637,12 @@ fn ensure_text_search_config_exists(name: &str) -> Result<(), CatalogError> {
             END
         )";
 
-    let exists = Spi::get_one_with_args::<bool>(EXISTS_QUERY, &[name.into()])
-        .map_err(|error| spi_error("failed to verify text search configuration", &error))?
-        .unwrap_or(false);
+    let exists = crate::catalog::spi_read::get_one_opt_with_args::<bool>(
+        EXISTS_QUERY,
+        &[name.into()],
+        "failed to verify text search configuration",
+    )?
+    .unwrap_or(false);
 
     if exists {
         Ok(())
@@ -918,7 +938,7 @@ fn reset_config_impl(key: Option<String>) -> Result<(), CatalogError> {
 
 fn get_config_impl() -> Result<pgrx::JsonB, CatalogError> {
     security::authorize_current_user(security::Operation::Search, Path::new(""))?;
-    Spi::get_one::<pgrx::JsonB>(
+    crate::catalog::spi_read::get_one_opt::<pgrx::JsonB>(
         "SELECT pg_catalog.jsonb_build_object(
              'allowed_roots', pg_catalog.to_jsonb(allowed_roots),
              'default_text_search_config', pg_catalog.to_jsonb(default_text_search_config),
@@ -939,8 +959,8 @@ fn get_config_impl() -> Result<pgrx::JsonB, CatalogError> {
              'change_event_retention_days', pg_catalog.to_jsonb(change_event_retention_days))
          FROM pgokf_private.config
          WHERE singleton",
-    )
-    .map_err(|error| spi_error("failed to read configuration", &error))?
+        "failed to read configuration",
+    )?
     .ok_or_else(|| CatalogError::internal("configuration row is missing", Path::new("")))
 }
 
@@ -953,10 +973,10 @@ fn get_config_impl() -> Result<pgrx::JsonB, CatalogError> {
 ///
 /// Returns a [`CatalogError`] when the configuration row cannot be read.
 pub fn allowed_roots() -> Result<Vec<PathBuf>, CatalogError> {
-    let roots = Spi::get_one::<Vec<String>>(
+    let roots = crate::catalog::spi_read::get_one_opt::<Vec<String>>(
         "SELECT allowed_roots FROM pgokf_private.config WHERE singleton",
-    )
-    .map_err(|error| spi_error("failed to read allowed_roots configuration", &error))?
+        "failed to read allowed_roots configuration",
+    )?
     .unwrap_or_default();
     Ok(roots.into_iter().map(PathBuf::from).collect())
 }
@@ -995,9 +1015,11 @@ pub fn enforce_allowed_roots(requested_path: &str) -> Result<(), CatalogError> {
 /// Returns a [`CatalogError`] when the configuration row cannot be read or is
 /// missing.
 pub fn sync_log_retention_days() -> Result<i32, CatalogError> {
-    Spi::get_one::<i32>("SELECT sync_log_retention_days FROM pgokf_private.config WHERE singleton")
-        .map_err(|error| spi_error("failed to read sync_log_retention_days", &error))?
-        .ok_or_else(|| CatalogError::internal("sync_log_retention_days is missing", Path::new("")))
+    crate::catalog::spi_read::get_one_opt::<i32>(
+        "SELECT sync_log_retention_days FROM pgokf_private.config WHERE singleton",
+        "failed to read sync_log_retention_days",
+    )?
+    .ok_or_else(|| CatalogError::internal("sync_log_retention_days is missing", Path::new("")))
 }
 
 /// The durable expected embedding dimension.
@@ -1013,9 +1035,11 @@ pub fn sync_log_retention_days() -> Result<i32, CatalogError> {
 /// Returns a [`CatalogError`] when the configuration row cannot be read or is
 /// missing.
 pub fn embedding_dim() -> Result<i32, CatalogError> {
-    Spi::get_one::<i32>("SELECT embedding_dim FROM pgokf_private.config WHERE singleton")
-        .map_err(|error| spi_error("failed to read embedding_dim", &error))?
-        .ok_or_else(|| CatalogError::internal("embedding_dim is missing", Path::new("")))
+    crate::catalog::spi_read::get_one_opt::<i32>(
+        "SELECT embedding_dim FROM pgokf_private.config WHERE singleton",
+        "failed to read embedding_dim",
+    )?
+    .ok_or_else(|| CatalogError::internal("embedding_dim is missing", Path::new("")))
 }
 
 /// The durable acknowledged-event retention window, in days.
@@ -1030,10 +1054,10 @@ pub fn embedding_dim() -> Result<i32, CatalogError> {
 /// Returns a [`CatalogError`] when the configuration row cannot be read or is
 /// missing.
 pub fn change_event_retention_days() -> Result<i32, CatalogError> {
-    Spi::get_one::<i32>(
+    crate::catalog::spi_read::get_one_opt::<i32>(
         "SELECT change_event_retention_days FROM pgokf_private.config WHERE singleton",
-    )
-    .map_err(|error| spi_error("failed to read change_event_retention_days", &error))?
+        "failed to read change_event_retention_days",
+    )?
     .ok_or_else(|| CatalogError::internal("change_event_retention_days is missing", Path::new("")))
 }
 

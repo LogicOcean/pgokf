@@ -81,7 +81,11 @@ fn resolve_seed_bundle(
     let bundles = Spi::connect(|client| {
         let table = client
             .select(
-                "SELECT DISTINCT bundle_id FROM pgokf.concepts WHERE id = $1 ORDER BY bundle_id",
+                "SELECT DISTINCT c.bundle_id
+                 FROM pgokf.concepts c
+                 JOIN pgokf.bundles b ON b.id = c.bundle_id AND b.enabled AND b.retired_at IS NULL
+                 WHERE c.id = $1
+                 ORDER BY c.bundle_id",
                 None,
                 &[concept_id.into()],
             )
@@ -163,7 +167,14 @@ fn seed_lexemes(bundle_id: i64, concept_id: &str) -> Result<Vec<String>, Catalog
 /// default AND). The lexemes are already normalized word stems; the assembled
 /// string is bound as a query **parameter** downstream, never interpolated.
 fn build_or_query(lexemes: &[String]) -> String {
-    lexemes.join(" or ")
+    lexemes
+        .iter()
+        .filter_map(|lexeme| {
+            let cleaned = lexeme.trim().trim_start_matches('-').replace('"', "");
+            (!cleaned.is_empty()).then_some(cleaned)
+        })
+        .collect::<Vec<_>>()
+        .join(" or ")
 }
 
 /// Core of `find_similar`: authorize, resolve the seed, extract salient lexemes,

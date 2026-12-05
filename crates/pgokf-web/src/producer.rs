@@ -197,7 +197,9 @@ impl ProducerAdmin {
     /// appended here so callers configure only the base.
     pub(crate) fn new(base: &str, token: &str) -> Result<Self> {
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
             .timeout(PRODUCER_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("failed to build the HTTP client")?;
         Ok(Self {

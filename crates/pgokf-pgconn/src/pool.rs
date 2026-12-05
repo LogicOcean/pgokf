@@ -129,14 +129,19 @@ impl Pool {
     /// Returns an error if the connection string cannot be parsed or the TLS
     /// trust store cannot be built.
     pub fn new(settings: PoolSettings<'_>) -> Result<Self> {
-        let config = crate::connection_config(settings.database_url, settings.force_tls)?;
+        let (cleaned_url, sslrootcert) = crate::extract_sslrootcert(settings.database_url);
+        let config = crate::connection_config(&cleaned_url, settings.force_tls)?;
         let manager_config = ManagerConfig {
             // A closed connection is detected without a round trip; one the
             // network dropped silently fails its first statement instead.
             recycling_method: RecyclingMethod::Fast,
         };
         let manager = if crate::should_use_tls(config.get_ssl_mode(), settings.force_tls) {
-            Manager::from_config(config, crate::rustls_connector()?, manager_config)
+            Manager::from_config(
+                config,
+                crate::rustls_connector_with_ca(sslrootcert.as_deref())?,
+                manager_config,
+            )
         } else {
             Manager::from_config(config, NoTls, manager_config)
         };

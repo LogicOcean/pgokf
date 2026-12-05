@@ -375,11 +375,11 @@ fn load_stored_projection(bundle_id: i64) -> Result<StoredProjection, CatalogErr
 /// before `ALTER EXTENSION ... UPDATE`) has no packages to reconcile, so the
 /// load is skipped rather than failing every sync until the update runs.
 fn load_stored_owners(bundle_id: i64) -> Result<BTreeMap<String, String>, CatalogError> {
-    let typed_tables_exist = Spi::get_one::<bool>(
+    let typed_tables_exist = spi_read::get_one_opt::<bool>(
         "SELECT pg_catalog.to_regclass('pgokf.scripts') IS NOT NULL
             AND pg_catalog.to_regclass('pgokf.reference_documents') IS NOT NULL",
-    )
-    .map_err(|error| spi_error("failed to probe the typed projections", &error))?
+        "failed to probe the typed projections",
+    )?
     .unwrap_or(false);
     if !typed_tables_exist {
         return Ok(BTreeMap::new());
@@ -423,10 +423,11 @@ fn load_stored_owners(bundle_id: i64) -> Result<BTreeMap<String, String>, Catalo
 /// byte-identical manifest with no row (an upgrade added the skills table to
 /// an already-synced bundle) is re-projected rather than judged unchanged.
 fn load_stored_skill_paths(bundle_id: i64) -> Result<BTreeSet<String>, CatalogError> {
-    let table_exists =
-        Spi::get_one::<bool>("SELECT pg_catalog.to_regclass('pgokf.skills') IS NOT NULL")
-            .map_err(|error| spi_error("failed to probe the skills projection", &error))?
-            .unwrap_or(false);
+    let table_exists = spi_read::get_one_opt::<bool>(
+        "SELECT pg_catalog.to_regclass('pgokf.skills') IS NOT NULL",
+        "failed to probe the skills projection",
+    )?
+    .unwrap_or(false);
     if !table_exists {
         return Ok(BTreeSet::new());
     }
@@ -1810,8 +1811,9 @@ fn refresh_bundle_impl(bundle_id: i64) -> Result<(String, SyncReport), CatalogEr
 
     // Lock on the stored canonical path so refresh serializes with a
     // concurrent register/refresh of the same bundle, then re-validate the
-    // root before touching the filesystem.
+    // root and allowed_roots containment before touching the filesystem.
     acquire_bundle_lock(&stored_path)?;
+    crate::catalog::config::enforce_allowed_roots(&stored_path)?;
     let canonical_root = resolve_bundle_root(&stored_path)?;
     let context = crate::catalog::change_event::ChangeContext::from_session()?;
     let report = run_bundle_sync(

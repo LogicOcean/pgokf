@@ -230,6 +230,7 @@ pub(crate) fn write_confined(root: &Path, path: &str, bytes: &[u8]) -> Result<()
     // writers, or a stale temporary left by an earlier crash, from colliding.
     let temp = parent.join(format!(".{name}.{}.pgokf-tmp", random_suffix()?));
     if let Err(error) = write_new(&temp, bytes) {
+        let _ = std::fs::remove_file(&temp);
         return Err(error).with_context(|| format!("writing {}", temp.display()));
     }
     if let Err(error) = std::fs::rename(&temp, &file) {

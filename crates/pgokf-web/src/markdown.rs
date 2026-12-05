@@ -86,10 +86,14 @@ fn sanitize(unsafe_html: &str) -> String {
 }
 
 /// Same-origin images only: a relative or root-relative path, never a
-/// scheme or a protocol-relative URL.
+/// scheme, protocol-relative URL, or backslash-prefixed URL.
 fn is_local_image(src: &str) -> bool {
     let src = src.trim();
-    !src.starts_with("//") && !src.contains(':')
+    !src.is_empty()
+        && !src.starts_with("//")
+        && !src.contains(':')
+        && !src.contains('\\')
+        && !src.chars().any(char::is_control)
 }
 
 /// Give every heading that has no explicit id a slug of its text, numbered

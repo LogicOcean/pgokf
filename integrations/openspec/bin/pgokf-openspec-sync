@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# pgokf-openspec-sync -- project an OpenSpec directory (`openspec/`) into a
+# deterministic OKF Markdown content bundle for pgokf.
+#
+# Modes:
+#   Dry run / export:  pgokf-openspec-sync --repo <name> --output-dir <dir>
+#   Apply to pgokf:    pgokf-openspec-sync --repo <name> --bundle <bundle> --apply
+#
+# Dependencies: bash, awk, sed, od, tr, jq, sha256sum (plus psql for --apply,
+# and optionally `openspec` for pre-sync strict validation).
+set -euo pipefail
+umask 077
+
+openspec_dir="openspec"
+repo_name=""
+bundle_name=""
+tenant="${OKF_TENANT:-}"
+database_url="${OKF_PG_URL:-}"
+output_dir=""
+apply=0
+include_archive=0
+skip_validate=0
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: pgokf-openspec-sync [options]
+  --openspec-dir <dir>   OpenSpec root directory (default: openspec)
+  --repo <name>          Repository or OpenSpec store identifier (required)
+  --bundle <name>        Target pgokf content bundle name (default: openspec-<repo>)
+  --tenant <id>          Optional pgokf.tenant scope (or OKF_TENANT)
+  --database-url <url>   PostgreSQL writer URL for --apply (or OKF_PG_URL)
+  --output-dir <dir>     Write projected OKF Markdown files into this directory
+  --include-archive      Also project openspec/changes/archive/* (status: deprecated)
+  --skip-validate        Skip running `openspec validate --all --strict`
+  --apply                Commit the bundle via pgokf.register_bundle_content_with_context
+EOF
+  exit 2
+}
+
+die() { printf 'pgokf-openspec-sync: error: %s\n' "$*" >&2; exit 1; }
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --openspec-dir) openspec_dir="${2:-}"; shift 2 ;;
+    --repo) repo_name="${2:-}"; shift 2 ;;
+    --bundle) bundle_name="${2:-}"; shift 2 ;;
+    --tenant) tenant="${2:-}"; shift 2 ;;
+    --database-url) database_url="${2:-}"; shift 2 ;;
+    --output-dir) output_dir="${2:-}"; shift 2 ;;
+    --include-archive) include_archive=1; shift ;;
+    --skip-validate) skip_validate=1; shift ;;
+    --apply) apply=1; shift ;;
+    -h|--help) usage ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+[ -n "${repo_name}" ] || die "--repo is required"
+openspec_dir="${openspec_dir%/}"
+[ -d "${openspec_dir}" ] || die "OpenSpec directory not found: ${openspec_dir}"
+[ -n "${bundle_name}" ] || bundle_name="openspec-${repo_name}"
+
+# Restrict repo/bundle identifiers to safe plain characters.
+case "${repo_name}" in
+  *[!A-Za-z0-9._/-]*|/*|*/|*..* ) die "invalid --repo name: ${repo_name}" ;;
+esac
+case "${bundle_name}" in
+  *[!A-Za-z0-9._-]*|.* ) die "invalid --bundle name: ${bundle_name}" ;;
+esac
+
+need_cmd jq
+need_cmd awk
+need_cmd sed
+need_cmd od
+need_cmd tr
+
+if [ "${apply}" -eq 1 ]; then
+  need_cmd psql
+  [ -n "${database_url}" ] || die "--apply requires --database-url or OKF_PG_URL"
+fi
+
+if [ "${skip_validate}" -eq 0 ] && command -v openspec >/dev/null 2>&1; then
+  project_root="$(cd "${openspec_dir}/.." && pwd)"
+  (cd "${project_root}" && openspec validate --all --strict) \
+    || die "openspec validate --all --strict failed; fix specs before syncing"
+fi
+
+commit_sha="unknown"
+if command -v git >/dev/null 2>&1; then
+  commit_sha="$(git -C "${openspec_dir}" rev-parse HEAD 2>/dev/null || printf 'unknown')"
+fi
+generated_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+stage_dir="$(mktemp -d)"
+trap 'rm -rf "${stage_dir}"' EXIT
+
+yaml_quote() {
+  jq -Rn --arg s "$1" '$s'
+}
+
+# Strip an existing YAML frontmatter block if a hand-authored file happens to have one.
+strip_frontmatter() {
+  awk '
+    NR == 1 && $0 == "---" { in_fm = 1; next }
+    in_fm && $0 == "---" { in_fm = 0; next }
+    !in_fm { print }
+  ' "$1"
+}
+
+# Extract the first ATX `# Heading` line as the concept title.
+extract_h1() {
+  strip_frontmatter "$1" | awk '
+    /^#[[:space:]]+/ {
+      sub(/^#[[:space:]]+/, "", $0)
+      sub(/[[:space:]]+#*[[:space:]]*$/, "", $0)
+      print $0
+      exit
+    }
+  '
+}
+
+file_count=0
+declare -a rel_paths=()
+
+# Collect specs and changes deterministically in sorted order.
+while IFS= read -r src_file; do
+  rel="${src_file#"${openspec_dir}/"}"
+  case "${rel}" in
+    changes/archive/*)
+      [ "${include_archive}" -eq 1 ] || continue
+      ;;
+  esac
+  # Skip reserved OKF bookkeeping filenames if present.
+  base="$(basename "${rel}")"
+  if [ "${base}" = "index.md" ] || [ "${base}" = "log.md" ]; then
+    continue
+  fi
+
+  artifact_kind=""
+  concept_type=""
+  status=""
+  extra_tag=""
+  capability=""
+  change_name=""
+  links_block=""
+
+  case "${rel}" in
+    specs/*/spec.md)
+      capability="${rel#specs/}"
+      capability="${capability%/spec.md}"
+      artifact_kind="spec"
+      concept_type="openspec-spec"
+      status="stable"
+      extra_tag="${capability}"
+      ;;
+    changes/archive/*)
+      artifact_kind="archive"
+      concept_type="openspec-archive"
+      status="deprecated"
+      change_name="${rel#changes/archive/}"
+      change_name="${change_name%%/*}"
+      extra_tag="${change_name}"
+      ;;
+    changes/*/specs/*/spec.md)
+      rest="${rel#changes/}"
+      change_name="${rest%%/*}"
+      capability="${rest#*/specs/}"
+      capability="${capability%/spec.md}"
+      artifact_kind="delta"
+      concept_type="openspec-delta"
+      status="draft"
+      extra_tag="${capability}"
+      if [ -f "${openspec_dir}/specs/${capability}/spec.md" ]; then
+        links_block="${links_block}- Canonical spec: [${capability}](/specs/${capability}/spec.md)\n"
+      fi
+      if [ -f "${openspec_dir}/changes/${change_name}/proposal.md" ]; then
+        links_block="${links_block}- Change proposal: [${change_name}](/changes/${change_name}/proposal.md)\n"
+      fi
+      ;;
+    changes/*/proposal.md)
+      rest="${rel#changes/}"
+      change_name="${rest%%/*}"
+      artifact_kind="proposal"
+      concept_type="openspec-proposal"
+      status="draft"
+      extra_tag="${change_name}"
+      if [ -f "${openspec_dir}/changes/${change_name}/design.md" ]; then
+        links_block="${links_block}- Design: [${change_name} design](/changes/${change_name}/design.md)\n"
+      fi
+      if [ -f "${openspec_dir}/changes/${change_name}/tasks.md" ]; then
+        links_block="${links_block}- Tasks: [${change_name} tasks](/changes/${change_name}/tasks.md)\n"
+      fi
+      ;;
+    changes/*/design.md)
+      rest="${rel#changes/}"
+      change_name="${rest%%/*}"
+      artifact_kind="design"
+      concept_type="openspec-design"
+      status="draft"
+      extra_tag="${change_name}"
+      if [ -f "${openspec_dir}/changes/${change_name}/proposal.md" ]; then
+        links_block="${links_block}- Proposal: [${change_name} proposal](/changes/${change_name}/proposal.md)\n"
+      fi
+      if [ -f "${openspec_dir}/changes/${change_name}/tasks.md" ]; then
+        links_block="${links_block}- Tasks: [${change_name} tasks](/changes/${change_name}/tasks.md)\n"
+      fi
+      ;;
+    changes/*/tasks.md)
+      rest="${rel#changes/}"
+      change_name="${rest%%/*}"
+      artifact_kind="tasks"
+      concept_type="openspec-tasks"
+      status="draft"
+      extra_tag="${change_name}"
+      if [ -f "${openspec_dir}/changes/${change_name}/proposal.md" ]; then
+        links_block="${links_block}- Proposal: [${change_name} proposal](/changes/${change_name}/proposal.md)\n"
+      fi
+      if [ -f "${openspec_dir}/changes/${change_name}/design.md" ]; then
+        links_block="${links_block}- Design: [${change_name} design](/changes/${change_name}/design.md)\n"
+      fi
+      ;;
+    *)
+      artifact_kind="document"
+      concept_type="openspec-doc"
+      status="draft"
+      ;;
+  esac
+
+  title="$(extract_h1 "${src_file}")"
+  if [ -z "${title}" ]; then
+    case "${artifact_kind}" in
+      delta) title="Delta: ${capability} (${change_name})" ;;
+      spec) title="${capability}" ;;
+      *) title="${rel%.md}" ;;
+    esac
+  fi
+  description="OpenSpec ${artifact_kind} from ${repo_name} (${rel})."
+
+  dest="${stage_dir}/${rel}"
+  mkdir -p "$(dirname "${dest}")"
+  {
+    printf '%s\n' '---'
+    printf 'type: %s\n' "$(yaml_quote "${concept_type}")"
+    printf 'title: %s\n' "$(yaml_quote "${title}")"
+    printf 'description: %s\n' "$(yaml_quote "${description}")"
+    printf 'status: %s\n' "$(yaml_quote "${status}")"
+    printf 'tags:\n'
+    printf '  - openspec\n'
+    printf '  - %s\n' "$(yaml_quote "${artifact_kind}")"
+    printf '  - %s\n' "$(yaml_quote "${repo_name}")"
+    if [ -n "${extra_tag}" ]; then
+      printf '  - %s\n' "$(yaml_quote "${extra_tag}")"
+    fi
+    printf 'generated:\n'
+    printf '  by: "pipeline:pgokf-openspec"\n'
+    printf '  at: %s\n' "$(yaml_quote "${generated_at}")"
+    printf 'openspec:\n'
+    printf '  repo: %s\n' "$(yaml_quote "${repo_name}")"
+    printf '  artifact_kind: %s\n' "$(yaml_quote "${artifact_kind}")"
+    printf '  source_path: %s\n' "$(yaml_quote "openspec/${rel}")"
+    printf '  commit: %s\n' "$(yaml_quote "${commit_sha}")"
+    if [ -n "${capability}" ]; then
+      printf '  capability: %s\n' "$(yaml_quote "${capability}")"
+    fi
+    if [ -n "${change_name}" ]; then
+      printf '  change: %s\n' "$(yaml_quote "${change_name}")"
+    fi
+    printf '%s\n\n' '---'
+    strip_frontmatter "${src_file}"
+    if [ -n "${links_block}" ]; then
+      printf '\n## OpenSpec Graph Links\n\n'
+      printf '%b' "${links_block}"
+    fi
+  } > "${dest}"
+
+  rel_paths+=("${rel}")
+  file_count=$((file_count + 1))
+done < <(find "${openspec_dir}" -type f -name '*.md' | LC_ALL=C sort)
+
+if [ "${file_count}" -eq 0 ]; then
+  printf '{"mode":"%s","bundle":"%s","repo":"%s","commit":"%s","file_count":0,"note":"no OpenSpec Markdown artifacts found"}\n' \
+    "$([ "${apply}" -eq 1 ] && printf apply || printf dry-run)" "${bundle_name}" "${repo_name}" "${commit_sha}"
+  exit 0
+fi
+
+if [ -n "${output_dir}" ]; then
+  mkdir -p "${output_dir}"
+  cp -R "${stage_dir}/." "${output_dir}/"
+fi
+
+if [ "${apply}" -eq 0 ]; then
+  jq -n \
+    --arg mode "dry-run" \
+    --arg bundle "${bundle_name}" \
+    --arg repo "${repo_name}" \
+    --arg commit "${commit_sha}" \
+    --arg output_dir "${output_dir}" \
+    --argjson file_count "${file_count}" \
+    '{mode:$mode,bundle:$bundle,repo:$repo,commit:$commit,file_count:$file_count,output_dir:(if $output_dir == "" then null else $output_dir end)}'
+  exit 0
+fi
+
+# Build a single-transaction SQL script passing paths and hex-encoded bytea
+# contents directly to pgokf.register_bundle_content_with_context.
+sql_file="${stage_dir}/.sync.sql"
+meta_json="$(jq -cn --arg repo "${repo_name}" --arg commit "${commit_sha}" '{pgokf_openspec:{schema_version:1,repo:$repo,commit:$commit}}')"
+ctx_json="$(jq -cn --arg repo "${repo_name}" --arg commit "${commit_sha}" '{producer:"pgokf-openspec",origin:("openspec:" + $repo),observed_source_generation:$commit}')"
+
+{
+  printf 'BEGIN;\n'
+  printf "SET LOCAL statement_timeout = '120s';\n"
+  printf "SET LOCAL lock_timeout = '15s';\n"
+  if [ -n "${tenant}" ]; then
+    tenant_lit="$(printf '%s' "${tenant}" | sed "s/'/''/g")"
+    printf "SELECT pg_catalog.set_config('pgokf.tenant', '%s', true);\n" "${tenant_lit}"
+  fi
+  printf 'CREATE TEMP TABLE _pgokf_openspec_stage (ordinal integer PRIMARY KEY, path text NOT NULL, content bytea NOT NULL) ON COMMIT DROP;\n'
+  ord=0
+  for rel in "${rel_paths[@]}"; do
+    ord=$((ord + 1))
+    path_lit="$(printf '%s' "${rel}" | sed "s/'/''/g")"
+    hex_bytes="$(od -An -tx1 -v "${stage_dir}/${rel}" | tr -d ' \n')"
+    printf "INSERT INTO _pgokf_openspec_stage VALUES (%d, '%s', decode('%s', 'hex'));\n" "${ord}" "${path_lit}" "${hex_bytes}"
+  done
+  bundle_lit="$(printf '%s' "${bundle_name}" | sed "s/'/''/g")"
+  meta_lit="$(printf '%s' "${meta_json}" | sed "s/'/''/g")"
+  ctx_lit="$(printf '%s' "${ctx_json}" | sed "s/'/''/g")"
+  printf "SELECT to_jsonb(r) FROM pgokf.register_bundle_content_with_context('%s', (SELECT array_agg(path ORDER BY ordinal) FROM _pgokf_openspec_stage), (SELECT array_agg(content ORDER BY ordinal) FROM _pgokf_openspec_stage), '%s'::jsonb, '%s'::jsonb) AS r;\n" \
+    "${bundle_lit}" "${meta_lit}" "${ctx_lit}"
+  printf 'COMMIT;\n'
+} > "${sql_file}"
+
+sync_json="$(psql "${database_url}" -X -v ON_ERROR_STOP=1 -tA -f "${sql_file}" | tail -n 1)"
+jq -n \
+  --arg mode "apply" \
+  --arg bundle "${bundle_name}" \
+  --arg repo "${repo_name}" \
+  --arg commit "${commit_sha}" \
+  --argjson file_count "${file_count}" \
+  --argjson catalog "${sync_json}" \
+  '{mode:$mode,bundle:$bundle,repo:$repo,commit:$commit,file_count:$file_count,catalog:$catalog}'

@@ -1,0 +1,90 @@
+# Copy outside the repository and replace every <...> placeholder.
+# Key Vault contains secret values; this manifest contains Key Vault references only.
+# Apply with:
+#   az containerapp create -g <resource-group> -n pgokf-mcp --yaml pgokf-mcp.yaml
+location: <azure-region>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>: {}
+properties:
+  environmentId: /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.App/managedEnvironments/<environment-name>
+  configuration:
+    activeRevisionsMode: Single
+    ingress:
+      # Set external: false if agents reach MCP only over VPN / corporate VNet.
+      external: true
+      targetPort: 8081
+      transport: http
+      allowInsecure: false
+    registries:
+      - server: <registry-name>.azurecr.io
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+    secrets:
+      - name: pg-reader-url
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-reader-url
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+      # Optional: include if team agents use `writer` or `admin` MCP tokens.
+      - name: pg-writer-url
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-writer-url
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+      # 32 random bytes, standard base64 (`openssl rand -base64 32`).
+      # Shared across all replicas so paginated cursors survive load balancing.
+      - name: mcp-cursor-key
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-mcp-cursor-key
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+  template:
+    containers:
+      - name: pgokf-mcp
+        # The companions image has no entrypoint: the command names the binary.
+        image: <registry-name>.azurecr.io/pgokf-companions@sha256:<image-digest>
+        command:
+          - pgokf-mcp
+        env:
+          - name: OKF_MCP_HTTP_BIND
+            value: 0.0.0.0:8081
+          # Empty refuses browser Origin headers (recommended for CLI/IDE agents).
+          - name: OKF_MCP_ALLOWED_ORIGINS
+            value: ''
+          # Optional: pin a single tenant (must match pgokf-web where tokens are minted).
+          # - name: OKF_TENANT
+          #   value: <tenant-id>
+          # Require certificate-verified TLS to PostgreSQL.
+          - name: OKF_PG_TLS
+            value: 'true'
+          # Optional: path to a mounted custom CA certificate bundle for private PG TLS.
+          # - name: OKF_PG_CA_CERT
+          #   value: /certs/pg-ca.crt
+          - name: OKF_PG_URL
+            secretRef: pg-reader-url
+          # Remove OKF_PG_WRITER_URL if this endpoint should stay strictly read-only.
+          - name: OKF_PG_WRITER_URL
+            secretRef: pg-writer-url
+          - name: OKF_MCP_CURSOR_KEY
+            secretRef: mcp-cursor-key
+        resources:
+          cpu: 0.5
+          memory: 1Gi
+        probes:
+          - type: Liveness
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+          - type: Readiness
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+    scale:
+      minReplicas: 2
+      maxReplicas: 10
+      rules:
+        - name: http-concurrency
+          http:
+            metadata:
+              concurrentRequests: '30'

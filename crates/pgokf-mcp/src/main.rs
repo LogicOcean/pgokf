@@ -94,6 +94,13 @@ struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     tls: Option<bool>,
 
+    /// 32-byte base64-encoded HMAC key used to sign pagination cursors
+    /// (`OKF_MCP_CURSOR_KEY` in the env file or the environment). Set a shared
+    /// key across replicas when running `--http` behind a load balancer such as
+    /// Azure Container Apps; when omitted, an ephemeral per-process key is used.
+    #[arg(long, hide_env_values = true)]
+    cursor_key: Option<String>,
+
     /// A `KEY=VALUE` file read for the settings above (an Agent Plugins
     /// package points at `${PLUGIN_DATA}/pgokf.env`). A flag on the command
     /// line wins over the file, and the file wins over the environment, so
@@ -109,6 +116,7 @@ struct Settings {
     writer_url: Option<String>,
     tenant: Option<String>,
     tls: bool,
+    cursor_key: Option<String>,
 }
 
 /// Apply the precedence: command line, then the env file, then the
@@ -129,6 +137,7 @@ fn resolve_settings(
     )?;
     let writer_url = pick(cli.writer_url.as_deref(), "OKF_PG_WRITER_URL");
     let tenant = pick(cli.tenant.as_deref(), "OKF_TENANT");
+    let cursor_key = pick(cli.cursor_key.as_deref(), "OKF_MCP_CURSOR_KEY");
     let tls = match cli.tls {
         Some(flag) => flag,
         None => pick(None, "OKF_PG_TLS").is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
@@ -138,6 +147,7 @@ fn resolve_settings(
         writer_url,
         tenant,
         tls,
+        cursor_key,
     })
 }
 
@@ -149,6 +159,7 @@ fn ambient_settings() -> BTreeMap<String, String> {
         "OKF_PG_WRITER_URL",
         "OKF_TENANT",
         "OKF_PG_TLS",
+        "OKF_MCP_CURSOR_KEY",
     ]
     .into_iter()
     .filter_map(|key| std::env::var(key).ok().map(|v| (key.to_owned(), v)))
@@ -209,6 +220,7 @@ async fn main() -> Result<()> {
         settings.tenant.as_deref(),
         settings.tls,
         statement_timeout(cli.http),
+        settings.cursor_key.as_deref(),
     )
     .await
     .context("failed to connect to the catalog")?;
@@ -395,6 +407,7 @@ mod tests {
             writer_url: None,
             tenant: None,
             tls: None,
+            cursor_key: None,
             env_file: None,
         }
     }
@@ -435,6 +448,7 @@ mod tests {
                 writer_url: None,
                 tenant: Some("acme".to_owned()),
                 tls: true,
+                cursor_key: None,
             }
         );
         assert_eq!(flagged.database_url, "postgresql://flag");

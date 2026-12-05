@@ -21,14 +21,24 @@
 // than it helps, so the pedantic doc-markdown lint is relaxed crate-wide.
 #![allow(clippy::doc_markdown)]
 
+use std::collections::{BTreeMap, HashSet};
+use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use futures::{StreamExt, TryStreamExt};
-use object_store::aws::AmazonS3Builder;
+use object_store::ClientOptions;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use okf_sync::PackageIndex;
+use serde_json::json;
+
+/// Default hard ceilings guarding memory and PostgreSQL's 1 GiB protocol cap.
+const DEFAULT_MAX_FILES: usize = 50_000;
+const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Command-line / environment configuration for one ingestion run.
 ///
@@ -113,9 +123,34 @@ struct Cli {
     /// store TLS is independent and unaffected by this flag.
     #[arg(long, env = "OKF_PG_TLS", default_value_t = false)]
     tls: bool,
+
+    /// Maximum objects accepted in one bundle snapshot.
+    #[arg(long, env = "OKF_INGEST_MAX_FILES", default_value_t = DEFAULT_MAX_FILES)]
+    max_files: usize,
+
+    /// Maximum byte size accepted for any single object.
+    #[arg(long, env = "OKF_INGEST_MAX_FILE_BYTES", default_value_t = DEFAULT_MAX_FILE_BYTES)]
+    max_file_bytes: u64,
+
+    /// Maximum aggregate byte size of one snapshot sent to PostgreSQL.
+    #[arg(long, env = "OKF_INGEST_MAX_SNAPSHOT_BYTES", default_value_t = DEFAULT_MAX_SNAPSHOT_BYTES)]
+    max_snapshot_bytes: u64,
 }
 
+/// Cached object metadata + bytes kept across `--watch` ticks so unchanged
+/// objects (matching `e_tag`, `size`, and `last_modified`) are not re-downloaded
+/// on every poll interval.
+struct CachedObject {
+    e_tag: Option<String>,
+    size: u64,
+    last_modified_ns: i64,
+    bytes: Vec<u8>,
+}
+
+type ObjectCache = BTreeMap<String, CachedObject>;
+
 /// One collected object: its bundle-relative path and verbatim bytes.
+#[derive(Clone)]
 struct BundleObject {
     path: String,
     bytes: Vec<u8>,
@@ -163,13 +198,14 @@ async fn run_once<S: ObjectStore>(
     store: &S,
     normalized_prefix: Option<&str>,
 ) -> Result<()> {
-    let objects = collect_bundle(store, normalized_prefix, cli.concurrency)
+    let mut cache = ObjectCache::new();
+    let objects = collect_bundle(cli, store, normalized_prefix, &mut cache)
         .await
         .context("failed to read the bundle from the object store")?;
 
     if objects.is_empty() {
         bail!(
-            "no OKF (.md) objects found under s3://{}/{}",
+            "no OKF (.md / Skill package) objects found under s3://{}/{}",
             cli.bucket,
             cli.prefix
         );
@@ -182,20 +218,15 @@ async fn run_once<S: ObjectStore>(
         normalized_prefix.unwrap_or_default()
     );
 
-    register_content(cli, objects)
+    register_content(cli, normalized_prefix, objects)
         .await
         .context("failed to register the bundle content in PostgreSQL")
 }
 
 /// Watch daemon: run an initial sync, then re-list and re-ingest on each
 /// interval, skipping passes whose collected content is byte-identical to the
-/// previous one. Runs until SIGINT or SIGTERM, then returns cleanly.
-///
-/// A transient error in one pass (a listing/download hiccup, a momentary
-/// database outage) is logged and the daemon keeps polling; it does not abort
-/// the whole watch. The initial collect is deliberately allowed to see an empty
-/// bundle without erroring, because a watched bundle may legitimately be
-/// populated after the daemon starts.
+/// previous one and caching unchanged objects by `(e_tag, size, last_modified)`
+/// so unchanged ticks issue zero GET requests. Runs until SIGINT or SIGTERM.
 async fn run_watch<S: ObjectStore>(
     cli: &Cli,
     store: &S,
@@ -209,12 +240,15 @@ async fn run_watch<S: ObjectStore>(
     );
 
     let mut last_hash: Option<[u8; blake3::OUT_LEN]> = None;
+    let mut cache = ObjectCache::new();
     let shutdown = pgokf_companion::daemon::shutdown_signal()?;
     pgokf_companion::daemon::run(
         Duration::from_secs(cli.interval),
         async || {
             // No change (or an empty bundle) keeps the prior fingerprint.
-            if let Some(hash) = sync_pass(cli, store, normalized_prefix, last_hash).await? {
+            if let Some(hash) =
+                sync_pass(cli, store, normalized_prefix, last_hash, &mut cache).await?
+            {
                 last_hash = Some(hash);
             }
             Ok(())
@@ -228,23 +262,23 @@ async fn run_watch<S: ObjectStore>(
     Ok(())
 }
 
-/// Run one watch pass: collect the current object set, and register it only
-/// when its content hash differs from `last_hash`. Returns the new hash when a
-/// (re)sync happened, or `None` when the pass was skipped (unchanged) or the
-/// bundle was empty.
+/// Run one watch pass: collect the current object set (reusing cached bytes for
+/// unchanged objects), and register it only when its content hash differs from
+/// `last_hash`.
 async fn sync_pass<S: ObjectStore>(
     cli: &Cli,
     store: &S,
     normalized_prefix: Option<&str>,
     last_hash: Option<[u8; blake3::OUT_LEN]>,
+    cache: &mut ObjectCache,
 ) -> Result<Option<[u8; blake3::OUT_LEN]>> {
-    let objects = collect_bundle(store, normalized_prefix, cli.concurrency)
+    let objects = collect_bundle(cli, store, normalized_prefix, cache)
         .await
         .context("failed to read the bundle from the object store")?;
 
     if objects.is_empty() {
         eprintln!(
-            "pgokf-ingest: no OKF (.md) objects under s3://{}/{}; waiting",
+            "pgokf-ingest: no OKF (.md / Skill package) objects under s3://{}/{}; waiting",
             cli.bucket,
             normalized_prefix.unwrap_or_default(),
         );
@@ -266,7 +300,7 @@ async fn sync_pass<S: ObjectStore>(
         cli.bucket,
         normalized_prefix.unwrap_or_default(),
     );
-    register_content(cli, objects)
+    register_content(cli, normalized_prefix, objects)
         .await
         .context("failed to register the bundle content in PostgreSQL")?;
     Ok(Some(hash))
@@ -287,16 +321,36 @@ fn hash_objects(objects: &[BundleObject]) -> [u8; blake3::OUT_LEN] {
     *hasher.finalize().as_bytes()
 }
 
-/// Construct the S3 object store from the environment (including an instance
-/// profile / IAM role) with CLI overrides layered on top.
+/// Construct the S3 object store from non-empty `AWS_*` environment variables
+/// (preserving EC2/ECS/IRSA instance-profile resolution even when a Compose
+/// template sets `AWS_ACCESS_KEY_ID=""`) with CLI overrides and explicit HTTP
+/// timeouts layered on top.
 fn build_object_store(cli: &Cli) -> Result<impl ObjectStore> {
-    // `from_env` seeds credentials from the standard AWS_* variables and, when
-    // none are set, from an EC2/ECS instance profile or assumed IAM role - so a
-    // production companion needs no static keys at all.
-    let mut builder = AmazonS3Builder::from_env()
+    let client_options = ClientOptions::new()
+        .with_connect_timeout(Duration::from_secs(10))
+        .with_timeout(Duration::from_mins(1));
+    let mut builder = AmazonS3Builder::new()
+        .with_client_options(client_options)
         .with_bucket_name(&cli.bucket)
         .with_region(&cli.region);
 
+    // Honor standard non-empty AWS_* environment variables without calling
+    // `AmazonS3Builder::from_env()`, which turns empty env vars (like
+    // `AWS_ACCESS_KEY_ID=""` from Docker Compose) into static empty keys that
+    // disable IAM/IRSA/IMDS credential resolution.
+    for (key, value) in std::env::vars() {
+        if value.is_empty() {
+            continue;
+        }
+        if let Ok(config_key) = AmazonS3ConfigKey::from_str(&key.to_ascii_lowercase()) {
+            builder = builder.with_config(config_key, value);
+        }
+    }
+
+    // CLI flags always win over env-derived config.
+    builder = builder
+        .with_bucket_name(&cli.bucket)
+        .with_region(&cli.region);
     if let Some(endpoint) = &cli.endpoint {
         builder = builder.with_endpoint(endpoint);
     }
@@ -313,10 +367,11 @@ fn build_object_store(cli: &Cli) -> Result<impl ObjectStore> {
     builder.build().map_err(anyhow::Error::from)
 }
 
-/// Normalize a caller-supplied prefix to `None` (whole bucket) or a
-/// trailing-slash-free `Some(prefix)` for object-store listing and stripping.
+/// Normalize a caller-supplied prefix through [`ObjectPath::from`] so interior
+/// `//` segments collapse identically to what object-store listings return.
 fn normalize_prefix(prefix: &str) -> Option<String> {
-    let trimmed = prefix.trim_matches('/');
+    let normalized = ObjectPath::from(prefix).to_string();
+    let trimmed = normalized.trim_matches('/');
     if trimmed.is_empty() {
         None
     } else {
@@ -324,75 +379,146 @@ fn normalize_prefix(prefix: &str) -> Option<String> {
     }
 }
 
-/// List every `.md` object under `prefix` and download it, deriving each
-/// object's bundle-relative path by stripping the prefix.
+/// List every catalog object (Markdown documents, `SKILL.md` manifests,
+/// reserved `index.md`/`log.md`, and Agent Skills package resources under
+/// `scripts/`, `references/`, `assets/`) under `prefix`, enforce size/count
+/// ceilings, and download only objects not already cached with matching
+/// `(e_tag, size, last_modified)`.
 async fn collect_bundle<S: ObjectStore>(
+    cli: &Cli,
     store: &S,
     prefix: Option<&str>,
-    concurrency: usize,
+    cache: &mut ObjectCache,
 ) -> Result<Vec<BundleObject>> {
-    let locations = list_markdown_locations(store, prefix).await?;
     let strip = prefix.map(|value| format!("{value}/"));
-    let downloads = futures::stream::iter(
-        locations
-            .into_iter()
-            .map(|location| download_object(store, location, strip.clone())),
-    )
-    .buffer_unordered(concurrency.max(1));
+    let metas = list_catalog_objects(store, prefix, strip.as_deref()).await?;
 
-    let mut objects: Vec<BundleObject> = downloads.try_collect().await?;
-    // A deterministic order keeps runs reproducible and logs readable; the
-    // server diffs by content, so order does not affect correctness.
+    if metas.len() > cli.max_files {
+        bail!(
+            "object store contains {} catalog files, exceeding --max-files ({})",
+            metas.len(),
+            cli.max_files
+        );
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut live_paths = HashSet::with_capacity(metas.len());
+    let mut to_download: Vec<(String, ObjectMeta)> = Vec::new();
+
+    for (rel_path, meta) in metas {
+        if meta.size > cli.max_file_bytes {
+            bail!(
+                "object '{rel_path}' is {} bytes, exceeding --max-file-bytes ({})",
+                meta.size,
+                cli.max_file_bytes
+            );
+        }
+        total_bytes = total_bytes.saturating_add(meta.size);
+        if total_bytes > cli.max_snapshot_bytes {
+            bail!(
+                "bundle snapshot is {total_bytes} bytes, exceeding --max-snapshot-bytes ({})",
+                cli.max_snapshot_bytes
+            );
+        }
+        live_paths.insert(rel_path.clone());
+        let last_modified_ns = meta.last_modified.timestamp_nanos_opt().unwrap_or(0);
+        let cache_hit = cache.get(&rel_path).is_some_and(|cached| {
+            cached.e_tag.is_some()
+                && cached.e_tag == meta.e_tag
+                && cached.size == meta.size
+                && cached.last_modified_ns == last_modified_ns
+        });
+        if !cache_hit {
+            to_download.push((rel_path, meta));
+        }
+    }
+
+    // Evict objects that no longer exist in the bucket.
+    cache.retain(|path, _| live_paths.contains(path));
+
+    let max_file_bytes = cli.max_file_bytes;
+    let downloaded: Vec<(String, CachedObject)> = futures::stream::iter(
+        to_download
+            .into_iter()
+            .map(|(rel_path, meta)| download_object(store, rel_path, meta, max_file_bytes)),
+    )
+    .buffer_unordered(cli.concurrency.max(1))
+    .try_collect()
+    .await?;
+
+    for (rel_path, entry) in downloaded {
+        cache.insert(rel_path, entry);
+    }
+
+    let mut objects: Vec<BundleObject> = cache
+        .iter()
+        .map(|(path, entry)| BundleObject {
+            path: path.clone(),
+            bytes: entry.bytes.clone(),
+        })
+        .collect();
     objects.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(objects)
 }
 
-/// List every Markdown object under `prefix`, in object-store listing order.
-///
-/// Only `.md` objects are concepts (the reserved `index.md` / `log.md` are
-/// handled server-side); skipping other objects keeps a stray non-Markdown file
-/// from aborting a strict sync.
-async fn list_markdown_locations<S: ObjectStore>(
+/// List objects under `prefix` and select the exact catalog set accepted by
+/// `okf_sync::PackageIndex` (Markdown documents with lowercase `.md`, `SKILL.md`
+/// manifests, reserved files, and package `scripts/`/`references/`/`assets/`).
+async fn list_catalog_objects<S: ObjectStore>(
     store: &S,
     prefix: Option<&str>,
-) -> Result<Vec<ObjectPath>> {
+    strip: Option<&str>,
+) -> Result<Vec<(String, ObjectMeta)>> {
     let list_prefix = prefix.map(ObjectPath::from);
     let mut listing = store.list(list_prefix.as_ref());
 
-    let mut locations = Vec::new();
+    let mut all: Vec<(String, ObjectMeta)> = Vec::new();
     while let Some(meta) = listing.next().await {
         let meta = meta.context("listing object store")?;
-        if meta
-            .location
-            .to_string()
-            .to_ascii_lowercase()
-            .ends_with(".md")
-        {
-            locations.push(meta.location);
+        let full = meta.location.to_string();
+        let rel = relative_path(&full, strip);
+        if !rel.is_empty() {
+            all.push((rel, meta));
         }
     }
-    Ok(locations)
+
+    let index = PackageIndex::from_paths(all.iter().map(|(rel, _)| rel.as_str()));
+    Ok(all
+        .into_iter()
+        .filter(|(rel, _)| index.classify(rel).is_some())
+        .collect())
 }
 
-/// Download one object and derive its bundle-relative path by stripping the
-/// listing prefix.
+/// Download one object and verify its actual byte length against `max_file_bytes`.
 async fn download_object<S: ObjectStore>(
     store: &S,
-    location: ObjectPath,
-    strip: Option<String>,
-) -> Result<BundleObject> {
+    rel_path: String,
+    meta: ObjectMeta,
+    max_file_bytes: u64,
+) -> Result<(String, CachedObject)> {
     let bytes = store
-        .get(&location)
+        .get(&meta.location)
         .await
-        .with_context(|| format!("downloading {location}"))?
+        .with_context(|| format!("downloading {}", meta.location))?
         .bytes()
         .await
-        .with_context(|| format!("reading {location}"))?;
-    let full = location.to_string();
-    Ok(BundleObject {
-        path: relative_path(&full, strip.as_deref()),
-        bytes: bytes.to_vec(),
-    })
+        .with_context(|| format!("reading {}", meta.location))?;
+    if bytes.len() as u64 > max_file_bytes {
+        bail!(
+            "downloaded object '{rel_path}' is {} bytes, exceeding --max-file-bytes ({max_file_bytes})",
+            bytes.len()
+        );
+    }
+    let last_modified_ns = meta.last_modified.timestamp_nanos_opt().unwrap_or(0);
+    Ok((
+        rel_path,
+        CachedObject {
+            e_tag: meta.e_tag,
+            size: meta.size,
+            last_modified_ns,
+            bytes: bytes.to_vec(),
+        },
+    ))
 }
 
 /// Derive an object's bundle-relative path by stripping the listing prefix.
@@ -410,30 +536,54 @@ fn relative_path(full: &str, strip: Option<&str>) -> String {
     }
 }
 
-/// Connect to PostgreSQL and call `pgokf.register_bundle_content`, printing the
-/// per-bucket sync counts it returns.
-async fn register_content(cli: &Cli, objects: Vec<BundleObject>) -> Result<()> {
+/// Connect to PostgreSQL and call `pgokf.register_bundle_content_with_context`,
+/// recording provenance and printing the per-bucket sync counts it returns.
+async fn register_content(
+    cli: &Cli,
+    normalized_prefix: Option<&str>,
+    objects: Vec<BundleObject>,
+) -> Result<()> {
+    let manifest_hash = blake3::Hash::from(hash_objects(&objects))
+        .to_hex()
+        .to_string();
+    let origin = match normalized_prefix {
+        Some(prefix) => format!("s3://{}/{prefix}", cli.bucket),
+        None => format!("s3://{}", cli.bucket),
+    };
+    let context = json!({
+        "producer": "pgokf-ingest",
+        "origin": origin,
+        "manifest_hash": manifest_hash,
+    });
     let (paths, contents): (Vec<String>, Vec<Vec<u8>>) =
         objects.into_iter().map(|o| (o.path, o.bytes)).unzip();
 
-    // The shared helper opens the link (NoTls by default; rustls TLS when --tls
-    // is set or the URL requires it) and drives the connection's protocol future
-    // on the returned background task.
     let (client, connection_handle) = pgokf_pgconn::connect(&cli.database_url, cli.tls)
         .await
         .context("connecting to PostgreSQL")?;
+    client
+        .batch_execute("SET statement_timeout = '120s'; SET lock_timeout = '30s';")
+        .await
+        .context("setting PostgreSQL timeouts")?;
     if let Some(tenant) = &cli.tenant {
         pgokf_pgconn::set_tenant(&client, tenant).await?;
     }
 
+    let empty_options = json!({});
     let row = client
         .query_one(
             "SELECT bundle_id, added, updated, removed, unchanged, total
-             FROM pgokf.register_bundle_content($1, $2, $3) AS r",
-            &[&cli.bundle_name, &paths, &contents],
+             FROM pgokf.register_bundle_content_with_context($1, $2, $3, $4, $5) AS r",
+            &[
+                &cli.bundle_name,
+                &paths,
+                &contents,
+                &empty_options,
+                &context,
+            ],
         )
         .await
-        .context("calling pgokf.register_bundle_content")?;
+        .context("calling pgokf.register_bundle_content_with_context")?;
 
     let bundle_id: i64 = row.get("bundle_id");
     let added: i32 = row.get("added");

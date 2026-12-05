@@ -96,14 +96,16 @@ fn spi_error(context: &'static str) -> impl Fn(pgrx::spi::Error) -> CatalogError
 /// `pgokf.get_config` function, so query parsing uses the very configuration
 /// that indexed the rows.
 pub(crate) fn effective_text_search_config() -> Result<String, CatalogError> {
-    Spi::get_one::<String>("SELECT pgokf.get_config() ->> 'default_text_search_config'")
-        .map_err(spi_error("failed to read text search configuration"))?
-        .ok_or_else(|| {
-            CatalogError::internal(
-                "default_text_search_config is missing from configuration",
-                Path::new(""),
-            )
-        })
+    crate::catalog::spi_read::get_one_opt::<String>(
+        "SELECT pgokf.get_config() ->> 'default_text_search_config'",
+        "failed to read text search configuration",
+    )?
+    .ok_or_else(|| {
+        CatalogError::internal(
+            "default_text_search_config is missing from configuration",
+            Path::new(""),
+        )
+    })
 }
 
 /// Resolve the effective `search_backend` policy name for this call.
@@ -113,14 +115,16 @@ pub(crate) fn effective_text_search_config() -> Result<String, CatalogError> {
 /// runs with invoker rights and cannot read the administrator-only
 /// `pgokf_private.config` table directly.
 pub(crate) fn effective_search_backend() -> Result<String, CatalogError> {
-    Spi::get_one::<String>("SELECT pgokf.get_config() ->> 'search_backend'")
-        .map_err(spi_error("failed to read search backend configuration"))?
-        .ok_or_else(|| {
-            CatalogError::internal(
-                "search_backend is missing from configuration",
-                Path::new(""),
-            )
-        })
+    crate::catalog::spi_read::get_one_opt::<String>(
+        "SELECT pgokf.get_config() ->> 'search_backend'",
+        "failed to read search backend configuration",
+    )?
+    .ok_or_else(|| {
+        CatalogError::internal(
+            "search_backend is missing from configuration",
+            Path::new(""),
+        )
+    })
 }
 
 /// The validated, borrow-ready structured filters for one `concept_search`
@@ -222,6 +226,10 @@ pub(crate) fn parse_cursor(
         .ok_or_else(cursor_error)?
         .as_f64()
         .ok_or_else(cursor_error)?;
+    let rank_f32 = rank as f32;
+    if !rank_f32.is_finite() {
+        return Err(cursor_error());
+    }
     let bundle_id = object
         .get("bundle_id")
         .ok_or_else(cursor_error)?
@@ -234,7 +242,7 @@ pub(crate) fn parse_cursor(
         .ok_or_else(cursor_error)?
         .to_owned();
     Ok(Some(Cursor {
-        rank: rank as f32,
+        rank: rank_f32,
         bundle_id,
         concept_id,
     }))
@@ -318,7 +326,10 @@ fn fresh_search_statement(contract_match: &str) -> String {
            ranked.title,
            ranked.type,
            ranked.rank,
-           ranked.headline,
+           pg_catalog.ts_headline(
+               $4::pg_catalog.regconfig,
+               pg_catalog.concat_ws(' ', c.title, c.description, c.body_text),
+               pg_catalog.websearch_to_tsquery($4::pg_catalog.regconfig, $1)) AS headline,
            ranked.freshness_state,
            ranked.freshness_reasons,
            ranked.freshness_scope,
@@ -342,7 +353,6 @@ fn fresh_search_statement(contract_match: &str) -> String {
            hits.title,
            hits.type,
            hits.rank,
-           hits.headline,
            COALESCE(fc.state, fp.state, fb.state, 'fresh') AS freshness_state,
            COALESCE(fc.reasons, fp.reasons, fb.reasons, '{{}}'::text[]) AS freshness_reasons,
            COALESCE(fc.scope_kind || ':' || fc.scope_key,

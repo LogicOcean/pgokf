@@ -213,11 +213,13 @@ fn describe_missing_provider(configured: &str) -> Result<String, CatalogError> {
 /// The configured `bm25_provider` policy value, read through the reader-callable
 /// `pgokf.get_config()` (the private table is not reader-readable).
 pub(crate) fn configured_provider() -> Result<String, CatalogError> {
-    Spi::get_one::<String>("SELECT pgokf.get_config() ->> 'bm25_provider'")
-        .map_err(spi_error("failed to read bm25_provider"))?
-        .ok_or_else(|| {
-            CatalogError::internal("bm25_provider is missing from configuration", Path::new(""))
-        })
+    crate::catalog::spi_read::get_one_opt::<String>(
+        "SELECT pgokf.get_config() ->> 'bm25_provider'",
+        "failed to read bm25_provider",
+    )?
+    .ok_or_else(|| {
+        CatalogError::internal("bm25_provider is missing from configuration", Path::new(""))
+    })
 }
 
 /// An opaque keyset-pagination cursor: the total-order position of the last row
@@ -449,11 +451,7 @@ pub(crate) const NATIVE_HITS_QUERY: &str = "
                c.path AS path,
                c.title AS title,
                c.type AS type,
-               pg_catalog.ts_rank_cd(c.body_tsv, q.query) AS rank,
-               pg_catalog.ts_headline(
-                   $4::pg_catalog.regconfig,
-                   pg_catalog.concat_ws(' ', c.title, c.description, c.body_text),
-                   q.query) AS headline
+               pg_catalog.ts_rank_cd(c.body_tsv, q.query) AS rank
         FROM pgokf.concepts c
         JOIN pgokf.bundles b ON b.id = c.bundle_id AND b.enabled AND b.retired_at IS NULL
         LEFT JOIN pgokf.concept_provenance cp
@@ -468,18 +466,30 @@ pub(crate) const NATIVE_HITS_QUERY: &str = "
           AND ($12 IS NULL OR c.type = ANY($12))";
 
 const NATIVE_QUERY: &str = "
-    SELECT hits.bundle_id,
-           hits.concept_id,
-           hits.path,
-           hits.title,
-           hits.type,
-           hits.rank,
-           hits.headline
-    FROM (";
+    SELECT ranked.bundle_id,
+           ranked.concept_id,
+           ranked.path,
+           ranked.title,
+           ranked.type,
+           ranked.rank,
+           pg_catalog.ts_headline(
+               $4::pg_catalog.regconfig,
+               pg_catalog.concat_ws(' ', c.title, c.description, c.body_text),
+               pg_catalog.websearch_to_tsquery($4::pg_catalog.regconfig, $1)) AS headline
+    FROM (
+        SELECT hits.bundle_id,
+               hits.concept_id,
+               hits.path,
+               hits.title,
+               hits.type,
+               hits.rank
+        FROM (";
 
 impl SearchBackend for NativeBackend {
     fn search(&self, request: &SearchRequest) -> Result<Vec<SearchHit>, CatalogError> {
-        let query = format!("{NATIVE_QUERY}{NATIVE_HITS_QUERY}\n    ) AS hits{KEYSET_ORDER_LIMIT}");
+        let query = format!(
+            "{NATIVE_QUERY}{NATIVE_HITS_QUERY}\n        ) AS hits{KEYSET_ORDER_LIMIT}\n    ) AS ranked\n    JOIN pgokf.concepts c ON c.bundle_id = ranked.bundle_id AND c.id = ranked.concept_id\n    ORDER BY ranked.rank DESC, ranked.bundle_id ASC, ranked.concept_id ASC"
+        );
         Spi::connect(|client| {
             let table = client
                 .select(&query, None, &bind_search_args(request))
@@ -948,11 +958,11 @@ fn rebuild() -> Result<bool, CatalogError> {
 /// `regconfig` does, so `pg_catalog.english` and `english` both work and a
 /// configuration outside `pg_catalog` keeps its qualifier.
 fn textsearch_config() -> Result<String, CatalogError> {
-    Spi::get_one::<String>("SELECT pgokf.get_config() ->> 'default_text_search_config'")
-        .map_err(spi_error("failed to read default_text_search_config"))?
-        .ok_or_else(|| {
-            CatalogError::internal("default_text_search_config is missing", Path::new(""))
-        })
+    crate::catalog::spi_read::get_one_opt::<String>(
+        "SELECT pgokf.get_config() ->> 'default_text_search_config'",
+        "failed to read default_text_search_config",
+    )?
+    .ok_or_else(|| CatalogError::internal("default_text_search_config is missing", Path::new("")))
 }
 
 /// Quote a text value as a SQL string literal for interpolation into DDL.

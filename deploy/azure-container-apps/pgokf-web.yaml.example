@@ -1,0 +1,133 @@
+# Copy outside the repository and replace every <...> placeholder.
+# Key Vault contains secret values; this manifest contains Key Vault references only.
+# Apply with:
+#   az containerapp create -g <resource-group> -n pgokf-web --yaml pgokf-web.yaml
+location: <azure-region>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>: {}
+properties:
+  environmentId: /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.App/managedEnvironments/<environment-name>
+  configuration:
+    activeRevisionsMode: Single
+    ingress:
+      external: true
+      targetPort: 8080
+      transport: http
+      allowInsecure: false
+    registries:
+      - server: <registry-name>.azurecr.io
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+    secrets:
+      - name: pg-reader-url
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-reader-url
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+      - name: pg-writer-url
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-writer-url
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+      - name: session-secret
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-web-session-secret
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+      - name: oidc-client-secret
+        keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-entra-client-secret
+        identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+      # Optional: uncomment if using Azure OpenAI for semantic/hybrid search in the UI.
+      # - name: embed-api-key
+      #   keyVaultUrl: https://<vault-name>.vault.azure.net/secrets/pgokf-embed-api-key
+      #   identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+  template:
+    containers:
+      - name: pgokf-web
+        # The companions image has no entrypoint: the command names the binary.
+        image: <registry-name>.azurecr.io/pgokf-companions@sha256:<image-digest>
+        command:
+          - pgokf-web
+        env:
+          - name: OKF_WEB_BIND
+            value: 0.0.0.0:8080
+          - name: OKF_WEB_TITLE
+            value: <team-catalog-title>
+          # Optional: pin a single tenant (keep identical with pgokf-mcp).
+          # - name: OKF_TENANT
+          #   value: <tenant-id>
+          # Require certificate-verified TLS to PostgreSQL.
+          - name: OKF_PG_TLS
+            value: 'true'
+          # Optional: path to a mounted custom CA certificate bundle for private PG TLS.
+          # - name: OKF_PG_CA_CERT
+          #   value: /certs/pg-ca.crt
+          # Microsoft Entra ID OIDC SSO configuration.
+          - name: OKF_WEB_AUTH
+            value: oidc
+          - name: OKF_WEB_OIDC_PROVIDER_NAME
+            value: Microsoft Entra ID
+          - name: OKF_WEB_OIDC_ISSUER
+            value: https://login.microsoftonline.com/<entra-tenant-id>/v2.0
+          - name: OKF_WEB_OIDC_CLIENT_ID
+            value: <entra-app-client-id>
+          - name: OKF_WEB_OIDC_REDIRECT_URL
+            value: https://<web-fqdn>/auth/callback
+          - name: OKF_WEB_OIDC_SCOPES
+            value: openid profile email
+          # Stable immutable identifier (sub); avoid reassigned email/UPN claims.
+          - name: OKF_WEB_OIDC_SUBJECT_CLAIMS
+            value: sub
+          - name: OKF_WEB_OIDC_GROUPS_CLAIM
+            value: groups
+          # Map Entra Security Group object IDs to pgokf-web roles (highest wins).
+          - name: OKF_WEB_AUTH_ROLE_MAP
+            value: <admins-group-oid>=admin,<approvers-group-oid>=approver,<editors-group-oid>=editor,<uploaders-group-oid>=uploader
+          - name: OKF_WEB_AUTH_DEFAULT_ROLE
+            value: viewer
+          # ACA Envoy ingress terminates TLS and appends the real client IP to X-Forwarded-For.
+          - name: OKF_WEB_AUTH_TRUSTED_PROXY
+            value: any
+          - name: OKF_WEB_COOKIE_SECURE
+            value: 'true'
+          - name: OKF_WEB_SESSION_HOURS
+            value: '12'
+          - name: OKF_WEB_POOL_SIZE
+            value: '8'
+          # Secrets from Azure Key Vault.
+          - name: OKF_PG_URL
+            secretRef: pg-reader-url
+          - name: OKF_PG_WRITER_URL
+            secretRef: pg-writer-url
+          - name: OKF_WEB_SESSION_SECRET
+            secretRef: session-secret
+          - name: OKF_WEB_OIDC_CLIENT_SECRET
+            secretRef: oidc-client-secret
+          # Optional: Azure OpenAI query embedding for semantic/hybrid search.
+          # - name: OKF_EMBED_ENDPOINT
+          #   value: https://<aoai-resource>.openai.azure.com/openai/deployments/<deployment>/embeddings?api-version=2024-06-01
+          # - name: OKF_EMBED_MODEL
+          #   value: <deployment>
+          # - name: OKF_EMBED_API_KEY
+          #   secretRef: embed-api-key
+        resources:
+          cpu: 0.5
+          memory: 1Gi
+        probes:
+          - type: Liveness
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+          - type: Readiness
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+    scale:
+      minReplicas: 2
+      maxReplicas: 5
+      rules:
+        - name: http-concurrency
+          http:
+            metadata:
+              concurrentRequests: '40'

@@ -148,9 +148,12 @@ pub fn parse_skill_manifest(
         path: path.clone(),
         source,
     })?;
+    if source.contains('\0') {
+        return Err(Error::NullByte { path });
+    }
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let (yaml, body) = frontmatter::split(source, &path, limits.max_frontmatter_bytes)?;
-    let frontmatter = parse_frontmatter(yaml, &path)?;
+    let frontmatter = parse_frontmatter(yaml, &path, limits.max_frontmatter_bytes)?;
 
     let name = required_string(&frontmatter, "name", &path)?;
     let description = required_string(&frontmatter, "description", &path)?;
@@ -240,12 +243,8 @@ pub fn is_valid_name(name: &str) -> bool {
 }
 
 /// Deserialize the YAML block as a JSON object, preserving every key.
-fn parse_frontmatter(yaml: &str, path: &str) -> Result<Map<String, Value>> {
-    let value: serde_yaml::Value =
-        serde_yaml::from_str(yaml).map_err(|source| Error::InvalidFrontmatter {
-            path: path.to_owned(),
-            source,
-        })?;
+fn parse_frontmatter(yaml: &str, path: &str, max_bytes: usize) -> Result<Map<String, Value>> {
+    let value = frontmatter::deserialize_bounded_yaml(yaml, path, max_bytes)?;
     let json = serde_json::to_value(value).map_err(|source| Error::InvalidMetadata {
         path: path.to_owned(),
         source,

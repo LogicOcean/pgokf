@@ -34,7 +34,7 @@
 //!   not resolve to the row that was read.
 
 use crate::service::DomainError;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use pgokf_companion::documents::{Document, now_iso};
 use pgokf_pgconn::Pool;
 use serde_json::{Value, json};
@@ -148,7 +148,9 @@ pub(crate) async fn call(
             "create_content_bundle" => create_content_bundle(tx, args).await,
             "refresh_bundle" => refresh_bundle(tx, args).await,
             "set_bundle_state" => set_bundle_state(tx, args).await,
-            other => bail!("unknown tool '{}'", echo(other)),
+            other => {
+                Err(DomainError::InvalidArgument(format!("unknown tool '{}'", echo(other))).into())
+            }
         })
         .await
 }
@@ -182,7 +184,10 @@ pub(crate) async fn list_bundles(client: &Client, args: &Value) -> Result<Value>
 /// is what `register_bundle_content` addresses.
 async fn lock_bundle_name(tx: &Transaction<'_>, name: &str) -> Result<()> {
     tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtext('pgokf.content_bundle'), hashtext($1))",
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pgokf.content_bundle:' || coalesce(nullif(current_setting('pgokf.tenant', true), ''), 'default')),
+             hashtext($1)
+         )",
         &[&name],
     )
     .await
@@ -194,16 +199,24 @@ async fn lock_bundle_name(tx: &Transaction<'_>, name: &str) -> Result<()> {
 async fn resolve(tx: &Transaction<'_>, args: &Value) -> Result<Bundle> {
     let by_id = match args.get("bundle_id") {
         None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_i64()
-                .ok_or_else(|| anyhow!("argument 'bundle_id' must be an integer"))?,
-        ),
+        Some(value) => Some(value.as_i64().ok_or_else(|| {
+            DomainError::InvalidArgument("argument 'bundle_id' must be an integer".into())
+        })?),
     };
     let by_name = args.get("bundle").and_then(Value::as_str);
     let row = match (by_id, by_name) {
-        (None, None) => bail!("name the bundle: pass 'bundle' (its name) or 'bundle_id'"),
-        (Some(_), Some(_)) => bail!("pass 'bundle' or 'bundle_id', not both"),
+        (None, None) => {
+            return Err(DomainError::InvalidArgument(
+                "name the bundle: pass 'bundle' (its name) or 'bundle_id'".into(),
+            )
+            .into());
+        }
+        (Some(_), Some(_)) => {
+            return Err(DomainError::InvalidArgument(
+                "pass 'bundle' or 'bundle_id', not both".into(),
+            )
+            .into());
+        }
         (Some(id), None) => tx
             .query_opt(
                 "SELECT b.id, coalesce(b.name, b.path), b.source_type, b.file_count,
@@ -213,7 +226,7 @@ async fn resolve(tx: &Transaction<'_>, args: &Value) -> Result<Bundle> {
             )
             .await
             .context("looking the bundle up")?
-            .ok_or_else(|| anyhow!("no bundle has id {id}"))?,
+            .ok_or_else(|| DomainError::NotFound(format!("no bundle has id {id}")))?,
         (None, Some(name)) => tx
             .query_opt(
                 "SELECT b.id, coalesce(b.name, b.path), b.source_type, b.file_count,
@@ -222,21 +235,19 @@ async fn resolve(tx: &Transaction<'_>, args: &Value) -> Result<Bundle> {
                 &[&name],
             )
             .await
-            .map_err(|error| {
+            .map_err(|_| {
                 // More than one row: a name that is not this session's alone.
-                anyhow!(
-                    "'{}' does not name one bundle in this session: {error}. A session that is \
-                     not scoped to a tenant sees every tenant's bundles, and a name may be \
-                     taken in more than one; start this server with --tenant, or pass \
-                     'bundle_id'",
+                DomainError::Conflict(format!(
+                    "'{}' does not name one bundle in this session: start this server with \
+                     --tenant, or pass 'bundle_id'",
                     echo(name)
-                )
+                ))
             })?
             .ok_or_else(|| {
-                anyhow!(
+                DomainError::NotFound(format!(
                     "no bundle is named '{}'; list_bundles shows them",
                     echo(name)
-                )
+                ))
             })?,
     };
     Ok(Bundle {
@@ -273,13 +284,14 @@ async fn same_bundle(tx: &Transaction<'_>, bundle: &Bundle) -> Result<()> {
     if seen == 1 && only == Some(bundle.id) {
         return Ok(());
     }
-    bail!(
+    Err(DomainError::Conflict(format!(
         "this server cannot write bundle {}: a write addresses a content bundle by name, and \
          in this server's own tenant '{}' is not that bundle alone ({seen} match). A bundle \
          belonging to another tenant is written by a server started with that --tenant",
         bundle.id,
         echo(&bundle.name)
-    )
+    ))
+    .into())
 }
 
 /// That the catalog keeps document sources. Without them a bundle cannot be
@@ -296,11 +308,13 @@ async fn ensure_sources(tx: &Transaction<'_>) -> Result<()> {
     if row.try_get::<_, bool>(0)? {
         return Ok(());
     }
-    bail!(
+    Err(DomainError::Conflict(
         "this catalog does not keep document sources (store_source is off), so a bundle cannot \
          be read back to be written whole. An admin turns it on with \
          pgokf.set_config('store_source', 'true') and refreshes the bundles"
+            .into(),
     )
+    .into())
 }
 
 /// That nothing in this bundle would be lost by writing it back from what
@@ -331,7 +345,7 @@ async fn ensure_nothing_lost(tx: &Transaction<'_>, bundle: &Bundle) -> Result<()
         (true, false) => "an index.md",
         _ => "a log.md",
     };
-    bail!(
+    Err(DomainError::Conflict(format!(
         "bundle {} ({}) carries {carries}. Those are the bundle's own bookkeeping, not \
          documents, so the catalog keeps no bytes of them - and writing one document rewrites \
          the whole bundle from what it does keep, which would drop them. The write is refused \
@@ -339,34 +353,38 @@ async fn ensure_nothing_lost(tx: &Transaction<'_>, bundle: &Bundle) -> Result<()
          at its source and re-synced; one built here can be re-created without those files",
         bundle.id,
         echo(&bundle.name)
-    )
+    ))
+    .into())
 }
 
 /// That this write will not put more into memory than this process is
 /// willing to hold.
 fn ensure_small_enough(bundle: &Bundle) -> Result<()> {
     if bundle.file_count > MAX_SNAPSHOT_FILES {
-        bail!(
+        return Err(DomainError::InvalidArgument(format!(
             "bundle {} holds {} files; writing one document rewrites the whole bundle, and this \
              server rewrites at most {MAX_SNAPSHOT_FILES}",
-            bundle.id,
-            bundle.file_count
-        );
+            bundle.id, bundle.file_count
+        ))
+        .into());
     }
     Ok(())
 }
 
 /// The paths a document write may not take: a skill package's manifest, and
-/// anything inside a package this bundle already holds. A package is served
-/// to agents whole by `get_skill`, scripts included, so it is not something
-/// a contribution edits its way into.
+/// anything inside a package this bundle already holds (including root-level
+/// skill packages with `package_root == ""`). A package is served to agents
+/// whole by `get_skill`, scripts included, so it is not something a
+/// contribution edits its way into.
 async fn ensure_not_a_package(tx: &Transaction<'_>, bundle: &Bundle, path: &str) -> Result<()> {
-    if path == "SKILL.md" || path.ends_with("/SKILL.md") {
-        bail!(
+    let lower = path.to_ascii_lowercase();
+    if lower == "skill.md" || lower.ends_with("/skill.md") {
+        return Err(DomainError::InvalidArgument(format!(
             "{} would be a skill package's manifest. A package is served to agents whole, \
              scripts included, so it is not written through this API",
             echo(path)
-        );
+        ))
+        .into());
     }
     let roots = tx
         .query(
@@ -377,12 +395,25 @@ async fn ensure_not_a_package(tx: &Transaction<'_>, bundle: &Bundle, path: &str)
         .context("reading the bundle's skill packages")?;
     for row in &roots {
         let root: String = row.try_get(0)?;
-        if !root.is_empty() && path.starts_with(&format!("{root}/")) {
-            bail!(
+        if root.is_empty() {
+            if path.starts_with("scripts/")
+                || path.starts_with("references/")
+                || path.starts_with("assets/")
+            {
+                return Err(DomainError::InvalidArgument(format!(
+                    "{} is inside the root skill package, which is served to agents whole; it is \
+                     not written through this API",
+                    echo(path)
+                ))
+                .into());
+            }
+        } else if path.starts_with(&format!("{root}/")) {
+            return Err(DomainError::InvalidArgument(format!(
                 "{} is inside the skill package {root}, which is served to agents whole; it is \
                  not written through this API",
                 echo(path)
-            );
+            ))
+            .into());
         }
     }
     Ok(())
@@ -411,12 +442,13 @@ async fn snapshot(tx: &Transaction<'_>, bundle_id: i64) -> Result<Vec<(String, V
         .context("measuring the bundle")?
         .try_get(0)?;
     if held > MAX_SNAPSHOT_BYTES {
-        bail!(
+        return Err(DomainError::InvalidArgument(format!(
             "bundle {bundle_id} holds {} MiB of documents; writing one rewrites the whole \
              bundle, and this server does not hold more than {} MiB at once",
             held / (1024 * 1024),
             MAX_SNAPSHOT_BYTES / (1024 * 1024)
-        );
+        ))
+        .into());
     }
     let rows = tx
         .query(
@@ -453,11 +485,12 @@ async fn snapshot(tx: &Transaction<'_>, bundle_id: i64) -> Result<Vec<(String, V
         // the rows are turned into owned buffers, in case they disagree.
         carried = carried.saturating_add(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
         if carried > MAX_SNAPSHOT_BYTES {
-            bail!(
+            return Err(DomainError::InvalidArgument(format!(
                 "bundle {bundle_id} holds more than {} MiB of documents; writing one rewrites \
                  the whole bundle, and this server does not hold that much at once",
                 MAX_SNAPSHOT_BYTES / (1024 * 1024)
-            );
+            ))
+            .into());
         }
         files.push((path, bytes));
     }
@@ -484,11 +517,11 @@ async fn resync(
     // that was read, rather than creating or replacing another.
     let landed = outcome.get("bundle_id").and_then(Value::as_i64);
     if landed != Some(bundle.id) {
-        bail!(
+        return Err(anyhow!(
             "the write addressed bundle {} by name but landed on {:?}; nothing was kept",
             bundle.id,
             landed
-        );
+        ));
     }
     Ok(outcome)
 }
@@ -507,12 +540,13 @@ async fn writable(tx: &Transaction<'_>, args: &Value) -> Result<Bundle> {
     bundle.content()?;
     same_bundle(tx, &bundle).await?;
     if bundle.retired {
-        bail!(
+        return Err(DomainError::Conflict(format!(
             "bundle {} ({}) is retired: it is out of the catalog until it is brought back, \
              which set_bundle_state does",
             bundle.id,
             echo(&bundle.name)
-        );
+        ))
+        .into());
     }
     ensure_nothing_lost(tx, &bundle).await?;
     ensure_small_enough(&bundle)?;
@@ -521,10 +555,9 @@ async fn writable(tx: &Transaction<'_>, args: &Value) -> Result<Bundle> {
 
 async fn put_document(tx: &Transaction<'_>, args: &Value, actor: &str) -> Result<Value> {
     let path = require_path(args)?;
-    let text = args
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing required string argument 'text'"))?;
+    let text = args.get("text").and_then(Value::as_str).ok_or_else(|| {
+        DomainError::InvalidArgument("missing required string argument 'text'".into())
+    })?;
 
     let bundle = writable(tx, args).await?;
     ensure_not_a_package(tx, &bundle, &path).await?;
@@ -538,18 +571,19 @@ async fn put_document(tx: &Transaction<'_>, args: &Value, actor: &str) -> Result
         .and_then(|at| std::str::from_utf8(&files[at].1).ok())
         .and_then(|text| Document::parse(text).ok());
 
-    let mut document = Document::parse(text).map_err(|why| anyhow!("{}: {why}", echo(&path)))?;
+    let mut document = Document::parse(text)
+        .map_err(|why| DomainError::InvalidArgument(format!("{}: {why}", echo(&path))))?;
     let now = now_iso();
     let set_aside = if existing.is_some() {
         document.contribute_edit(actor, &now, stored.as_ref())
     } else {
         document
             .contribute_new(actor, &now)
-            .map_err(|why| anyhow!("{}: {why}", echo(&path)))?
+            .map_err(|why| DomainError::InvalidArgument(format!("{}: {why}", echo(&path))))?
     };
     document
         .validate(&path)
-        .map_err(|why| anyhow!("{}: {why}", echo(&path)))?;
+        .map_err(|why| DomainError::InvalidArgument(format!("{}: {why}", echo(&path))))?;
     let bytes = document.render().into_bytes();
 
     match existing {
@@ -614,7 +648,9 @@ async fn create_content_bundle(tx: &Transaction<'_>, args: &Value) -> Result<Val
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow!("missing required string argument 'name'"))?;
+        .ok_or_else(|| {
+            DomainError::InvalidArgument("missing required string argument 'name'".into())
+        })?;
     // Registering an existing content bundle with no files would empty it,
     // so the check and the creation are one: the lock is what every other
     // writer of this name takes too.
@@ -667,20 +703,22 @@ async fn refresh_bundle(tx: &Transaction<'_>, args: &Value) -> Result<Value> {
 }
 
 async fn set_bundle_state(tx: &Transaction<'_>, args: &Value) -> Result<Value> {
-    let state = args
-        .get("state")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing required string argument 'state'"))?;
+    let state = args.get("state").and_then(Value::as_str).ok_or_else(|| {
+        DomainError::InvalidArgument("missing required string argument 'state'".into())
+    })?;
     let bundle = resolve(tx, args).await?;
     let sql = match state {
         "enabled" => "SELECT pgokf.set_bundle_enabled($1, true)",
         "disabled" => "SELECT pgokf.set_bundle_enabled($1, false)",
         "retired" => "SELECT pgokf.retire_bundle($1)",
         "active" => "SELECT pgokf.unretire_bundle($1)",
-        other => bail!(
-            "'state' is enabled, disabled, retired, or active, not '{}'",
-            echo(other)
-        ),
+        other => {
+            return Err(DomainError::InvalidArgument(format!(
+                "'state' is enabled, disabled, retired, or active, not '{}'",
+                echo(other)
+            ))
+            .into());
+        }
     };
     tx.execute(sql, &[&bundle.id])
         .await
@@ -688,14 +726,30 @@ async fn set_bundle_state(tx: &Transaction<'_>, args: &Value) -> Result<Value> {
     Ok(json!({ "bundle_id": bundle.id, "bundle": bundle.name, "state": state }))
 }
 
-/// The `path` argument, which every document tool needs.
+/// The `path` argument, which every document tool needs. Rejects NUL bytes,
+/// leading slashes, backslashes, and `.` / `..` segments up front.
 fn require_path(args: &Value) -> Result<String> {
     let path = args
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .ok_or_else(|| anyhow!("missing required string argument 'path'"))?;
+        .ok_or_else(|| {
+            DomainError::InvalidArgument("missing required string argument 'path'".into())
+        })?;
+    if path.starts_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(DomainError::InvalidArgument(format!(
+            "invalid document path '{}'",
+            echo(path)
+        ))
+        .into());
+    }
     Ok(path.to_owned())
 }
 

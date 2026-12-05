@@ -320,8 +320,10 @@ impl TrustedProxies {
     /// TCP `peer` is not one of them, that is the peer itself. When the peer
     /// is a trusted proxy, it is the rightmost `X-Forwarded-For` address that
     /// is not itself trusted - the real client as the outermost trusted proxy
-    /// saw it. A prefix an attacker spoofs sits to the left of the address the
-    /// proxy appended, so it is never chosen.
+    /// saw it. When `any` proxy is trusted (such as Azure Container Apps Envoy
+    /// ingress), every hop matches `trusts`, so select the rightmost entry
+    /// appended by the directly connected proxy rather than the leftmost
+    /// attacker-spoofable entry.
     pub(crate) fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
         let peer = peer?;
         if !self.trusts(peer) {
@@ -334,11 +336,14 @@ impl TrustedProxies {
             .flat_map(|value| value.split(','))
             .filter_map(|hop| hop.trim().parse::<IpAddr>().ok())
             .collect();
+        if self.any {
+            return forwarded.last().copied().or(Some(peer));
+        }
         forwarded
             .iter()
             .rev()
             .find(|ip| !self.trusts(**ip))
-            .or_else(|| forwarded.first())
+            .or_else(|| forwarded.last())
             .copied()
             .or(Some(peer))
     }
@@ -1035,7 +1040,10 @@ impl UsersAuth {
             bail!("{name:?} is not a valid user name (letters, digits, . _ - @ +)");
         }
         let display = validated_display(display)?;
-        let hash = validated_password(password).and_then(hash_password)?;
+        let password_owned = validated_password(password)?.to_owned();
+        let hash = tokio::task::spawn_blocking(move || hash_password(&password_owned))
+            .await
+            .context("hashing password")??;
         self.store.insert(name, role, &hash, display).await
     }
 
@@ -1048,7 +1056,10 @@ impl UsersAuth {
     /// so nothing lingers on disk. The caller re-issues the changer's own
     /// cookie so they stay signed in.
     pub(crate) async fn set_password(&self, name: &str, password: &str) -> Result<()> {
-        let hash = validated_password(password).and_then(hash_password)?;
+        let password_owned = validated_password(password)?.to_owned();
+        let hash = tokio::task::spawn_blocking(move || hash_password(&password_owned))
+            .await
+            .context("hashing password")??;
         // A person the identity provider brought stays one (the store
         // refuses to give them a password): two people under one name would
         // be the alternative.
@@ -1107,16 +1118,23 @@ impl UsersAuth {
         // here is neither a wrong password nor grounds for a cooldown.
         let record = self.record(name).await?;
         // A person the provider brought has no password here: their name
-        // is verified against the decoy like a name nobody has.
+        // is verified against the decoy like a name nobody has. Run Argon2id on
+        // the blocking pool so tokio worker threads are never stalled.
         let hash = record
             .as_ref()
             .and_then(|r| r.hash.as_deref())
-            .unwrap_or(DECOY_HASH);
-        let verified = PasswordHash::new(hash).is_ok_and(|parsed| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &parsed)
-                .is_ok()
-        });
+            .unwrap_or(DECOY_HASH)
+            .to_owned();
+        let password_bytes = password.as_bytes().to_vec();
+        let verified = tokio::task::spawn_blocking(move || {
+            PasswordHash::new(&hash).is_ok_and(|parsed| {
+                Argon2::default()
+                    .verify_password(&password_bytes, &parsed)
+                    .is_ok()
+            })
+        })
+        .await
+        .context("verifying password")?;
         match record {
             Some(record) if verified && record.hash.is_some() => {
                 self.forget_failures(name, peer);
@@ -1164,9 +1182,16 @@ impl UsersAuth {
         failures.retain(|_, f| now.duration_since(f.until) < FAILURE_MEMORY);
         let key = (name.to_owned(), peer);
         if !failures.contains_key(&key) && failures.len() >= MAX_TRACKED_FAILURES {
-            // The map is full of live entries; do not let a new name grow it
-            // further. The flood is already being cooled by those it displaced.
-            return;
+            // Evict the entry with the earliest cooldown/timestamp instead of
+            // dropping the new failure, so table-filling cannot disable
+            // brute-force throttling on active targets.
+            if let Some(oldest_key) = failures
+                .iter()
+                .min_by_key(|(_, f)| (f.until, f.count))
+                .map(|(k, _)| k.clone())
+            {
+                failures.remove(&oldest_key);
+            }
         }
         let entry = failures.entry(key).or_insert(Failures {
             count: 0,
@@ -1727,6 +1752,20 @@ mod tests {
         assert!(!six.contains("fe80::1".parse().unwrap()));
         assert!(Cidr::parse("10.0.0.0/33").is_err());
         assert!(Cidr::parse("nope").is_err());
+    }
+
+    #[test]
+    fn trust_any_proxy_uses_rightmost_forwarded_hop_not_spoofed_leftmost() {
+        let proxies = TrustedProxies::parse("any").expect("valid");
+        let proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        let client: IpAddr = "203.0.113.7".parse().unwrap();
+        let mut xff = HeaderMap::new();
+        xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 203.0.113.7"),
+        );
+
+        assert_eq!(proxies.client_ip(&xff, Some(proxy)), Some(client));
     }
 
     #[test]

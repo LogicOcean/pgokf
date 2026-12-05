@@ -23,8 +23,8 @@
     }
   },
   "packages": {
-    "workflow": "cd69b5e6871be0b00a2679d1e9c555528ebf8450cddc38e6aaa3b931d91720c5",
-    "triggers": "bc8c3081cf402233c4a1e3972ee2df217b2e9d3a44fd4525d11c7aaf794ba6ca",
+    "workflow": "44bf0741423e18d9f3f869ded95d4b49e1ed61816f3ed8b90832e385452f39ff",
+    "triggers": "9c2db0b63d10bf3a4da651eff44186278af6d3626ad6170d2a5ff1aeb456c4c5",
     "permissions": "d8d6aceb1abc41990618a503082c3badcca8897feee0976f222af5b74e30bec2",
     "env": "4b54b06eca505534cdcbd3c2936a45f5442b41393415b9b8fd37eb42a7ac1184",
     "jobs": {

@@ -124,7 +124,7 @@ RUST_TEST_THREADS=1 cargo pgrx test pg18 --no-default-features --features pg18 #
 
 ## Project status
 
-Pre-1.0 (`0.7.0` source; latest published release `0.6.0`). The enumerated SQL surface is treated as stable and every change ships an upgrade script verified `upgrade == fresh`, but per SemVer a `0.MINOR` bump may still carry a breaking change (called out in [CHANGELOG.md](CHANGELOG.md)). Reaching `1.0.0` is a deliberate decision, not an automatic bump.
+Pre-1.0 (`0.8.0` source; latest published release `0.7.0`). The enumerated SQL surface is treated as stable and every change ships an upgrade script verified `upgrade == fresh`, but per SemVer a `0.MINOR` bump may still carry a breaking change (called out in [CHANGELOG.md](CHANGELOG.md)). Reaching `1.0.0` is a deliberate decision, not an automatic bump.
 
 Published stable artifacts target PostgreSQL 15–18 on amd64 and arm64. CI also requires **PostgreSQL 19** (`pg19`, the GA `postgres:19` image and PGDG `19.x` packages): clippy, the in-database suite and an image smoke test, none of them published. No PG19 image or .deb is published yet; publishing one is a separate, reviewed change to the package matrix. A prerelease tag or package is refused, so a major is tested only once it ships.
 

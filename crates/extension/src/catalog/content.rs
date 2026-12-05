@@ -126,8 +126,17 @@ fn validate_arrays(paths: &[String], contents: &[Vec<u8>]) -> Result<(), Catalog
     }
 
     let max_bytes = guc::max_file_bytes();
+    let max_bundle_bytes = guc::max_bundle_bytes();
+    let mut total_bytes: usize = 0;
+    let mut seen_paths = std::collections::HashSet::with_capacity(paths.len());
     for (path, content) in paths.iter().zip(contents) {
         validate_content_path(path)?;
+        if !seen_paths.insert(path.as_str()) {
+            return Err(CatalogError::invalid_parameter(
+                format!("duplicate path in content bundle: {path}"),
+                Path::new(path),
+            ));
+        }
         if content.len() > max_bytes {
             return Err(CatalogError::invalid_parameter(
                 format!(
@@ -135,6 +144,15 @@ fn validate_arrays(paths: &[String], contents: &[Vec<u8>]) -> Result<(), Catalog
                     content.len()
                 ),
                 Path::new(path),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(content.len());
+        if total_bytes > max_bundle_bytes {
+            return Err(CatalogError::invalid_parameter(
+                format!(
+                    "content bundle total is {total_bytes} bytes, exceeding the pgokf.max_bundle_bytes ceiling of {max_bundle_bytes}"
+                ),
+                Path::new(""),
             ));
         }
     }

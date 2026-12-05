@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
+use std::fmt;
 
 use crate::{Error, Result};
 
@@ -102,6 +104,168 @@ pub fn split<'source>(
     Ok((&after_open[..yaml_end], &after_open[body_start..]))
 }
 
+/// Hard upper bound on expanded YAML nodes in a single frontmatter block,
+/// stopping YAML alias/anchor amplification (billion-laughs) mid-parse.
+const MAX_YAML_NODES: usize = 16_384;
+/// Hard ceiling on expanded YAML scalar bytes regardless of `max_bytes`.
+const MAX_EXPANDED_YAML_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum expanded byte budget so small test limits never reject normal keys.
+const MIN_EXPANDED_YAML_BYTES: usize = 65_536;
+
+struct YamlBudget {
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+}
+
+impl YamlBudget {
+    fn new(max_frontmatter_bytes: usize) -> Self {
+        let byte_budget = max_frontmatter_bytes
+            .saturating_mul(4)
+            .clamp(MIN_EXPANDED_YAML_BYTES, MAX_EXPANDED_YAML_BYTES);
+        Self {
+            remaining_nodes: MAX_YAML_NODES,
+            remaining_bytes: byte_budget,
+        }
+    }
+
+    fn charge_node<E: serde::de::Error>(&mut self) -> std::result::Result<(), E> {
+        if self.remaining_nodes == 0 {
+            return Err(E::custom(
+                "YAML frontmatter exceeds expanded node limit (possible alias amplification)",
+            ));
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+
+    fn charge_bytes<E: serde::de::Error>(&mut self, len: usize) -> std::result::Result<(), E> {
+        if len > self.remaining_bytes {
+            return Err(E::custom(
+                "YAML frontmatter exceeds expanded size limit (possible alias amplification)",
+            ));
+        }
+        self.remaining_bytes -= len;
+        Ok(())
+    }
+}
+
+struct BoundedYamlSeed<'a>(&'a mut YamlBudget);
+
+impl<'de> DeserializeSeed<'de> for BoundedYamlSeed<'_> {
+    type Value = serde_yaml::Value;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(BoundedYamlVisitor(self.0))
+    }
+}
+
+struct BoundedYamlVisitor<'a>(&'a mut YamlBudget);
+
+impl<'de> Visitor<'de> for BoundedYamlVisitor<'_> {
+    type Value = serde_yaml::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any YAML value within expansion bounds")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        Ok(serde_yaml::Value::Bool(value))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        Ok(serde_yaml::Value::Number(value.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        Ok(serde_yaml::Value::Number(value.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        Ok(serde_yaml::Value::Number(value.into()))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        self.0.charge_bytes(value.len())?;
+        Ok(serde_yaml::Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(
+        self,
+        value: String,
+    ) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        self.0.charge_bytes(value.len())?;
+        Ok(serde_yaml::Value::String(value))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        Ok(serde_yaml::Value::Null)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        self.0.charge_node()?;
+        Ok(serde_yaml::Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        BoundedYamlSeed(self.0).deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        self.0.charge_node()?;
+        let mut out = serde_yaml::Sequence::new();
+        while let Some(elem) = seq.next_element_seed(BoundedYamlSeed(self.0))? {
+            out.push(elem);
+        }
+        Ok(serde_yaml::Value::Sequence(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        self.0.charge_node()?;
+        let mut out = serde_yaml::Mapping::new();
+        while let Some(key) = map.next_key_seed(BoundedYamlSeed(self.0))? {
+            let value = map.next_value_seed(BoundedYamlSeed(self.0))?;
+            out.insert(key, value);
+        }
+        Ok(serde_yaml::Value::Mapping(out))
+    }
+}
+
+/// Deserialize a YAML block into a [`serde_yaml::Value`] while enforcing strict
+/// expanded node and byte budgets so alias/anchor bombs fail before allocation.
+pub(crate) fn deserialize_bounded_yaml(
+    yaml: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<serde_yaml::Value> {
+    let mut budget = YamlBudget::new(max_bytes);
+    let deserializer = serde_yaml::Deserializer::from_str(yaml);
+    BoundedYamlSeed(&mut budget)
+        .deserialize(deserializer)
+        .map_err(|source| Error::InvalidFrontmatter {
+            path: path.to_owned(),
+            source,
+        })
+}
+
 /// Split and deserialize a leading `---`-delimited YAML block as OKF concept
 /// frontmatter (see [`split`] for the delimiter rules).
 ///
@@ -114,8 +278,9 @@ pub fn parse<'source>(
     max_bytes: usize,
 ) -> Result<(Frontmatter, &'source str)> {
     let (yaml, body) = split(source, path, max_bytes)?;
+    let bounded = deserialize_bounded_yaml(yaml, path, max_bytes)?;
     let raw: RawFrontmatter =
-        serde_yaml::from_str(yaml).map_err(|source| Error::InvalidFrontmatter {
+        serde_yaml::from_value(bounded).map_err(|source| Error::InvalidFrontmatter {
             path: path.to_owned(),
             source,
         })?;
@@ -194,7 +359,8 @@ pub fn index_okf_version(source: &[u8], max_bytes: usize) -> Option<String> {
     }
     let yaml_end = yaml_end?;
 
-    let parsed: IndexFrontmatter = serde_yaml::from_str(&after_open[..yaml_end]).ok()?;
+    let bounded = deserialize_bounded_yaml(&after_open[..yaml_end], "index.md", max_bytes).ok()?;
+    let parsed: IndexFrontmatter = serde_yaml::from_value(bounded).ok()?;
     match parsed.okf_version? {
         serde_yaml::Value::String(text) => {
             let trimmed = text.trim();
@@ -260,5 +426,26 @@ mod tests {
 
         // Act / Assert
         assert_eq!(index_okf_version(source, LIMIT), None);
+    }
+
+    #[test]
+    fn parse_rejects_yaml_alias_amplification() {
+        // Arrange: a small YAML payload whose aliases expand far past the
+        // frontmatter byte budget (billion-laughs style amplification).
+        let payload = "x".repeat(2048);
+        let mut yaml = format!("---\ntype: note\ntitle: Bomb\nbase: &a \"{payload}\"\nitems:\n");
+        for _ in 0..80 {
+            yaml.push_str("  - *a\n");
+        }
+        yaml.push_str("---\nbody\n");
+
+        // Act
+        let result = super::parse(&yaml, "bomb.md", 4096);
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(crate::Error::InvalidFrontmatter { .. })
+        ));
     }
 }

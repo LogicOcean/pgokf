@@ -144,6 +144,21 @@ pub(crate) fn record(
     concept_id: Option<&str>,
     detail: Option<&str>,
 ) -> Result<(), CatalogError> {
+    // On a hot standby / read replica, pgokf_private.access_log cannot accept
+    // INSERT/DELETE writes. Warn rather than aborting reader queries so
+    // streaming standbys can serve get_concept_source and skill reads cleanly.
+    let in_recovery = crate::catalog::spi_read::get_one_opt::<bool>(
+        "SELECT pg_catalog.pg_is_in_recovery()",
+        "failed to check recovery state before access-log write",
+    )?
+    .unwrap_or(false);
+    if in_recovery {
+        pgrx::warning!(
+            "pgokf: skipping access_log write for {op} on read-only standby (bundle_id={bundle_id})"
+        );
+        return Ok(());
+    }
+
     Spi::run_with_args(
         "INSERT INTO pgokf_private.access_log (tenant_id, op, bundle_id, concept_id, detail)
          VALUES (pgokf_private.effective_tenant(), $1, $2, $3, $4)",

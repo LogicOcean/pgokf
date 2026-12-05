@@ -185,11 +185,11 @@ fn unknown_bundle_error(bundle_id: i64) -> CatalogError {
 /// callers are `SECURITY DEFINER` bodies already tenant-confined by
 /// [`security::enforce_bundle_tenant`]).
 pub(crate) fn bundle_path(bundle_id: i64) -> Result<String, CatalogError> {
-    Spi::get_one_with_args::<String>(
+    crate::catalog::spi_read::get_one_opt_with_args::<String>(
         "SELECT path FROM pgokf.bundles WHERE id = $1",
         &[bundle_id.into()],
-    )
-    .map_err(|error| spi_error("failed to look up bundle path", &error))?
+        "failed to look up bundle path",
+    )?
     .ok_or_else(|| unknown_bundle_error(bundle_id))
 }
 
@@ -571,10 +571,14 @@ fn escalate_blanket_invalidation(visited: &HashSet<i64>) -> Result<(), CatalogEr
              dependency_invalidation_epoch = bf.dependency_invalidation_epoch + 1,
              updated_at = pg_catalog.now()
          WHERE bf.state <> 'retired'
+           AND bf.tenant_id IN (
+               SELECT DISTINCT b.tenant_id FROM pgokf.bundles b WHERE b.id = ANY($1)
+           )
            AND NOT (bf.bundle_id = ANY($1))
            AND EXISTS (SELECT 1
                        FROM pgokf.freshness_dependency d
                        WHERE d.target_bundle_id = bf.bundle_id
+                         AND d.tenant_id = bf.tenant_id
                          AND d.enabled
                          AND d.target_scope_kind = 'bundle')",
         &[walked.into()],
@@ -1423,6 +1427,19 @@ fn register_dependency_impl(
     // either side is indistinguishable from an unregistered bundle.
     security::enforce_bundle_tenant(source_bundle_id)?;
     security::enforce_bundle_tenant(target_bundle_id)?;
+    let same_tenant = crate::catalog::spi_read::get_one_opt_with_args::<bool>(
+        "SELECT (SELECT tenant_id FROM pgokf.bundles WHERE id = $1)
+              = (SELECT tenant_id FROM pgokf.bundles WHERE id = $2)",
+        &[source_bundle_id.into(), target_bundle_id.into()],
+        "failed to verify dependency bundle tenants",
+    )?
+    .unwrap_or(false);
+    if !same_tenant {
+        return Err(CatalogError::invalid_parameter(
+            "source_bundle_id and target_bundle_id must belong to the same tenant",
+            Path::new(""),
+        ));
+    }
 
     // Serialize against an in-flight mutation of the source bundle before
     // reading its generation (see the fn-level note).
@@ -1431,11 +1448,11 @@ fn register_dependency_impl(
     Spi::run_with_args("SELECT pg_catalog.pg_advisory_xact_lock($1)", &[key.into()])
         .map_err(|error| spi_error("failed to acquire bundle advisory lock", &error))?;
 
-    let baseline = Spi::get_one_with_args::<i64>(
+    let baseline = crate::catalog::spi_read::get_one_opt_with_args::<i64>(
         "SELECT catalog_generation FROM pgokf.bundles WHERE id = $1",
         &[source_bundle_id.into()],
-    )
-    .map_err(|error| spi_error("failed to read source catalog generation", &error))?
+        "failed to read source catalog generation",
+    )?
     .ok_or_else(|| unknown_bundle_error(source_bundle_id))?;
 
     // connect_mut + next(): an ON CONFLICT DO NOTHING conflict returns zero
@@ -1493,7 +1510,7 @@ fn register_dependency_impl(
 /// tenant, so the two are indistinguishable (the same rule
 /// [`security::enforce_bundle_tenant`] applies to bundles).
 fn select_dependency_in_tenant(dependency_id: i64) -> Result<Option<i64>, CatalogError> {
-    Spi::get_one_with_args::<i64>(
+    crate::catalog::spi_read::get_one_opt_with_args::<i64>(
         "SELECT target_bundle_id
          FROM pgokf.freshness_dependency
          WHERE dependency_id = $1
@@ -1502,8 +1519,8 @@ fn select_dependency_in_tenant(dependency_id: i64) -> Result<Option<i64>, Catalo
                 AND NOT (SELECT pgokf.tenant_required()))
              OR tenant_id = pg_catalog.current_setting('pgokf.tenant', true))",
         &[dependency_id.into()],
+        "failed to look up freshness dependency",
     )
-    .map_err(|error| spi_error("failed to look up freshness dependency", &error))
 }
 
 /// The shared `22023` for an unknown (or cross-tenant) dependency id.
@@ -1580,14 +1597,29 @@ fn mark_reconciling_impl(bundle_id: i64, producer: Option<&str>) -> Result<i64, 
     security::enforce_bundle_tenant(bundle_id)?;
     let _ = bundle_path(bundle_id)?;
     set_bundle_state(bundle_id, "reconciling", &[], producer, None)?;
-    Spi::get_one_with_args::<i64>(
-        "UPDATE pgokf.bundle_freshness
-         SET claimed_invalidation_epoch = dependency_invalidation_epoch
-         WHERE bundle_id = $1
-         RETURNING claimed_invalidation_epoch",
-        &[bundle_id.into()],
-    )
-    .map_err(|error| spi_error("failed to claim the dependency invalidation epoch", &error))?
+    Spi::connect_mut(|client| {
+        let table = client
+            .update(
+                "UPDATE pgokf.bundle_freshness
+                 SET claimed_invalidation_epoch = dependency_invalidation_epoch
+                 WHERE bundle_id = $1
+                 RETURNING claimed_invalidation_epoch",
+                Some(1),
+                &[bundle_id.into()],
+            )
+            .map_err(|error| {
+                spi_error("failed to claim the dependency invalidation epoch", &error)
+            })?;
+        if table.is_empty() {
+            return Ok(None);
+        }
+        table.first().get_one::<i64>().map_err(|error| {
+            spi_error(
+                "failed to read claimed dependency invalidation epoch",
+                &error,
+            )
+        })
+    })?
     .ok_or_else(|| {
         CatalogError::internal(
             format!("bundle {bundle_id} has no freshness row to claim"),
@@ -1816,7 +1848,11 @@ fn repair_bundle_freshness_impl(
             Path::new(""),
         ));
     }
-    let reasons = validated_reasons(reason_codes)?;
+    let reasons = if state == "fresh" && reason_codes.is_empty() {
+        Vec::new()
+    } else {
+        validated_reasons(reason_codes)?
+    };
     Spi::run_with_args(
         "INSERT INTO pgokf.bundle_freshness
              (bundle_id, tenant_id, state, reason_codes, stale_since, last_reconciled_at,

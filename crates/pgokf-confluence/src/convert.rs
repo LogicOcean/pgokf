@@ -795,20 +795,13 @@ impl Renderer<'_, '_> {
                         "- ".to_owned()
                     };
                     let content = self.children(&item.children)?;
-                    let mut lines = content.trim().lines();
-                    let mut rendered = marker.clone();
-                    push_output(&mut rendered, lines.next().unwrap_or_default())?;
-                    for line in lines {
-                        push_output(&mut rendered, "\n")?;
-                        push_output(&mut rendered, &" ".repeat(marker.len()))?;
-                        push_output(&mut rendered, line)?;
-                    }
-                    rendered
+                    render_list_item(&marker, &content)?
                 }
                 Node::Text(text) if text.trim().is_empty() => continue,
                 _ => {
                     self.warn("Unexpected list child retained as an additional list item");
-                    format!("- {}", self.node(child)?.trim())
+                    let content = self.node(child)?;
+                    render_list_item("- ", &content)?
                 }
             };
             if count > 0 {
@@ -943,6 +936,19 @@ fn yaml_safe(json: &str) -> String {
         }
     }
     output
+}
+
+fn render_list_item(marker: &str, content: &str) -> Result<String> {
+    let mut lines = content.trim().lines();
+    let mut rendered = marker.to_owned();
+    push_output(&mut rendered, lines.next().unwrap_or_default())?;
+    let indent = " ".repeat(marker.len());
+    for line in lines {
+        push_output(&mut rendered, "\n")?;
+        push_output(&mut rendered, &indent)?;
+        push_output(&mut rendered, line)?;
+    }
+    Ok(rendered)
 }
 
 fn frontmatter(source: &SourceIdentity, page: &Page) -> Result<String> {

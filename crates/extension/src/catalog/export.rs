@@ -954,11 +954,11 @@ pub(crate) fn validate_dest_dir(dest_dir: &str) -> Result<PathBuf, CatalogError>
 
 /// Reject an unknown `bundle_id` before any file is written.
 fn ensure_bundle_exists(bundle_id: i64) -> Result<(), CatalogError> {
-    let exists = Spi::get_one_with_args::<bool>(
+    let exists = crate::catalog::spi_read::get_one_opt_with_args::<bool>(
         "SELECT EXISTS (SELECT 1 FROM pgokf.bundles WHERE id = $1)",
         &[bundle_id.into()],
-    )
-    .map_err(|error| spi_error("failed to look up bundle", &error))?
+        "failed to look up bundle",
+    )?
     .unwrap_or(false);
     if exists {
         Ok(())
