@@ -31,6 +31,9 @@
 #[cfg(feature = "embeddings")]
 pub mod embeddings;
 
+#[cfg(feature = "embeddings-sync")]
+pub mod embed_sync;
+
 #[cfg(feature = "documents")]
 pub mod documents;
 

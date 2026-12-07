@@ -34,7 +34,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use axum::http::HeaderName;
 use clap::Parser;
-use pgokf_companion::embeddings::EmbeddingsClient;
+use pgokf_companion::embed_sync::{self, ReconcileConfig};
+use pgokf_companion::embeddings::{EmbedAuth, EmbeddingsClient};
 use pgokf_companion::mcp_token::Role as McpRole;
 
 use crate::auth::{Authenticator, Cidr, HeaderAuth, Role, RoleMapping, Sessions, UsersAuth};
@@ -80,12 +81,22 @@ async fn main() -> Result<()> {
 
     let embedder = match (&cli.embed_endpoint, &cli.embed_model) {
         (Some(endpoint), Some(model)) => {
-            let client = EmbeddingsClient::new(endpoint, model.clone(), cli.embed_api_key.clone())?;
+            let auth = EmbedAuth::from_config(
+                cli.embed_auth.as_deref(),
+                cli.embed_api_key.clone(),
+                cli.embed_azure_client_id.clone(),
+            )?;
+            let client = EmbeddingsClient::with_auth(endpoint, model.clone(), auth)?
+                .with_dimensions(cli.embed_dimensions);
             check_embedding_dimension(&db, &client, model).await?;
             Some(client)
         }
         _ => None,
     };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (embed_sync_trigger, embed_sync_task) =
+        spawn_embed_listener(&cli, embedder.as_ref(), &shutdown_rx);
     let catalog_name = cli.title.clone().unwrap_or_else(|| {
         pgokf_pgconn::parse_config(&database_url)
             .ok()
@@ -116,6 +127,7 @@ async fn main() -> Result<()> {
         builds: tokio::sync::Semaphore::new(routes::MAX_PLUGIN_BUILDS),
         stores,
         embedder,
+        embed_sync_trigger,
         producer,
         catalog_name,
         tenant: cli.tenant.clone(),
@@ -142,11 +154,66 @@ async fn main() -> Result<()> {
         if let Err(error) = shutdown.await {
             eprintln!("pgokf-web: shutdown signal error: {error}");
         }
+        let _ = shutdown_tx.send(true);
     })
     .await
     .context("serving HTTP")?;
+    if let Some(handle) = embed_sync_task {
+        let _ = handle.await;
+    }
     eprintln!("pgokf-web: stopped");
     Ok(())
+}
+
+fn spawn_embed_listener(
+    cli: &Cli,
+    embedder: Option<&EmbeddingsClient>,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+) -> (
+    Option<Arc<tokio::sync::Notify>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let (Some(channel), Some(writer_url), Some(embed_client)) = (
+        cli.embed_listen_channel.as_deref(),
+        cli.writer_url.as_deref(),
+        embedder,
+    ) else {
+        return (None, None);
+    };
+
+    let trigger = Arc::new(tokio::sync::Notify::new());
+    let task_trigger = Arc::clone(&trigger);
+    let task_client = embed_client.clone();
+    let channel_name = channel.to_owned();
+    let reconcile_cfg = ReconcileConfig {
+        database_url: writer_url.to_owned(),
+        tls: cli.tls,
+        tenant: cli.tenant.clone(),
+        bundle: None,
+        dim_override: None,
+        batch_size: cli.embed_batch_size,
+        max_chars: cli.embed_max_chars,
+        log_prefix: "pgokf-web".to_owned(),
+    };
+    let mut task_shutdown = shutdown_rx.clone();
+    let handle = tokio::spawn(async move {
+        let stop = async move {
+            let _ = task_shutdown.wait_for(|&stopped| stopped).await;
+            Ok(())
+        };
+        if let Err(error) = embed_sync::run_listen_loop(
+            &reconcile_cfg,
+            &task_client,
+            &channel_name,
+            Some(task_trigger),
+            stop,
+        )
+        .await
+        {
+            eprintln!("pgokf-web: embedding listener stopped with error: {error:#}");
+        }
+    });
+    (Some(trigger), Some(handle))
 }
 
 fn log_startup_banner(cli: &Cli, app: &App, version: &str, sql_version: &str) {
@@ -562,6 +629,15 @@ fn read_password() -> Result<String> {
 /// lexical results until it answers).
 async fn check_embedding_dimension(db: &Db, client: &EmbeddingsClient, model: &str) -> Result<()> {
     let expected = db.config().await?["embedding_dim"].as_i64();
+    if let (Some(expected), Some(configured)) = (expected, client.dimensions())
+        && i64::try_from(configured).ok() != Some(expected)
+    {
+        bail!(
+            "configured --embed-dimensions ({configured}) disagrees with the catalog's \
+             embedding_dim ({expected}); align OKF_EMBED_DIMENSIONS or update \
+             pgokf.set_config('embedding_dim', ...) first"
+        );
+    }
     match client.embed(&["pgokf".to_owned()]).await {
         Ok(vectors) => {
             let width = vectors.first().map(Vec::len).unwrap_or_default();

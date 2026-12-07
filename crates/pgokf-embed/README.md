@@ -75,16 +75,20 @@ Every flag has an environment-variable equivalent:
 | Flag | Env | Meaning |
 | --- | --- | --- |
 | `--database-url` | `OKF_PG_URL` | PostgreSQL URL for a `pgokf_writer` role (required) |
-| `--endpoint` | `OKF_EMBED_ENDPOINT` | Base URL of the embeddings server (required) |
+| `--endpoint` | `OKF_EMBED_ENDPOINT` | Base URL of the embeddings server, or full Azure OpenAI / Microsoft Foundry embeddings URL (required) |
 | `--model` | `OKF_EMBED_MODEL` | Model name sent in the request body (required) |
-| `--api-key` | `OKF_EMBED_API_KEY` | Bearer token (optional for local servers) |
+| `--auth` | `OKF_EMBED_AUTH` | Authentication mode: `auto` (default), `none`, `api-key`, or `azure-managed-identity` |
+| `--api-key` | `OKF_EMBED_API_KEY` | Bearer / API key (optional for local servers or Managed Identity) |
+| `--azure-client-id` | `OKF_EMBED_AZURE_CLIENT_ID` | Optional Azure User-Assigned Managed Identity client ID for Microsoft Foundry |
 | `--bundle` | `OKF_EMBED_BUNDLE` | Restrict to one bundle id |
 | `--dim` | `OKF_EMBED_DIM` | Override the target dimension (default: `embedding_dim`) |
+| `--dimensions` | `OKF_EMBED_DIMENSIONS` | Matryoshka `dimensions` override sent in embedding requests (e.g. `1536` for `text-embedding-3-large`) |
 | `--batch-size` | `OKF_EMBED_BATCH` | Concepts per HTTP request (default 32) |
 | `--max-chars` | `OKF_EMBED_MAX_CHARS` | Per-concept input character bound (default 8000) |
 | `--tenant` | `OKF_TENANT` | Apply a `pgokf.tenant` scope for the session (required once the catalog's `require_tenant` policy is on; run one daemon per tenant then) |
 | `--tls` | `OKF_PG_TLS` | Require a TLS-encrypted link to PostgreSQL (default off) |
-| `--watch` | `OKF_WATCH` | Run as a daemon: re-check for concepts without a vector every `--interval` seconds (default off) |
+| `--listen` | `OKF_EMBED_LISTEN_CHANNEL` | Event-driven mode: stay idle on PostgreSQL `LISTEN <channel>` and reconcile only when catalog updates commit (zero polling cadence) |
+| `--watch` | `OKF_WATCH` | Run as a polling daemon: re-check for concepts without a vector every `--interval` seconds (default off; mutually exclusive with `--listen`) |
 | `--interval` | `OKF_WATCH_INTERVAL` | Seconds between watch passes, minimum 1 (default 60) |
 
 ### Daemon mode

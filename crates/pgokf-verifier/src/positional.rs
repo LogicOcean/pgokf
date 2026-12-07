@@ -113,8 +113,10 @@ fn check_sql_inner(source: &str, depth: usize) -> Result<(), String> {
                         return Err("unproven SQL expression".into());
                     }
                     check_sql_inner(&sql, depth + 1)?;
-                } else if builders::config_restore_body(source) {
-                    // The complete body contract derives quoted assignments.
+                } else if builders::config_restore_body(source)
+                    || builders::listen_channel_body(source)
+                {
+                    // The complete body contract derives quoted assignments or LISTEN %I.
                 } else if let Some(queries) = builders::adoption_queries(source)? {
                     for query in queries {
                         check_sql_inner(&query, depth + 1)?;

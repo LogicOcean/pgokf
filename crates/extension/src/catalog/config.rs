@@ -1022,6 +1022,22 @@ pub fn sync_log_retention_days() -> Result<i32, CatalogError> {
     .ok_or_else(|| CatalogError::internal("sync_log_retention_days is missing", Path::new("")))
 }
 
+/// The durable opt-in `LISTEN`/`NOTIFY` channel, or `None` when disabled
+/// (empty). Used by `SECURITY DEFINER` bundle lifecycle paths (`unregister`,
+/// `set_bundle_enabled`, `retire`, `unretire`) so update listeners observe
+/// every catalog mutation alongside sync notifications.
+///
+/// # Errors
+///
+/// Returns a [`CatalogError`] when the configuration row cannot be read.
+pub fn notify_channel() -> Result<Option<String>, CatalogError> {
+    Ok(crate::catalog::spi_read::get_one_opt::<String>(
+        "SELECT notify_channel FROM pgokf_private.config WHERE singleton",
+        "failed to read notify_channel",
+    )?
+    .filter(|channel| !channel.is_empty()))
+}
+
 /// The durable expected embedding dimension.
 ///
 /// Read from the singleton config row for the embedding-ingestion and

@@ -77,6 +77,9 @@ pub(crate) struct App {
     /// Where directory bundles are reachable from this process, if at all.
     pub stores: crate::store::Stores,
     pub embedder: Option<EmbeddingsClient>,
+    /// On-demand trigger for the update-driven embedding reconciler when
+    /// `OKF_EMBED_LISTEN_CHANNEL` is configured; `None` when disabled.
+    pub embed_sync_trigger: Option<Arc<tokio::sync::Notify>>,
     /// The repository-registry producer's admin API client, for the
     /// Registry tab's credential controls; `None` when no producer admin
     /// URL/token pair is configured. Holds the static admin bearer token -
@@ -180,6 +183,7 @@ pub(crate) fn router(app: Shared) -> Router {
             get(admin_repository_page).post(admin_repository),
         )
         .route("/admin/settings", get(admin_settings_page))
+        .route("/admin/embeddings/sync", post(admin_embeddings_sync))
         .route("/review", get(review_page))
         .route("/review/{bundle_id}/{*concept_id}", post(concept_review))
         .merge(
@@ -2025,6 +2029,7 @@ struct AdminSettingsPage {
     shell: Shell,
     admin: AdminShell,
     config_json: String,
+    embed_sync_enabled: bool,
 }
 
 /// An identity provider's settings as the Admin page's form shows them:
@@ -5777,13 +5782,38 @@ async fn change_cadence(
     }
 }
 
-async fn admin_settings_page(State(app): State<Shared>, session: Session) -> PageResult {
+async fn admin_settings_page(
+    State(app): State<Shared>,
+    session: Session,
+    Query(params): Query<NoticeParams>,
+) -> PageResult {
     admin(&session)?;
+    let outcome = AdminOutcome {
+        notice: non_empty(&params.notice),
+        error: None,
+    };
     html(&AdminSettingsPage {
         shell: Shell::new(&app, &session, &AdminTab::Settings.title(), "admin"),
-        admin: AdminTab::Settings.shell(AdminOutcome::default()),
+        admin: AdminTab::Settings.shell(outcome),
         config_json: serde_json::to_string_pretty(&app.db.config().await?).unwrap_or_default(),
+        embed_sync_enabled: app.embed_sync_trigger.is_some(),
     })
+}
+
+async fn admin_embeddings_sync(State(app): State<Shared>, session: Session) -> PageResult {
+    let person = admin(&session)?;
+    let Some(trigger) = app.embed_sync_trigger.as_ref() else {
+        return Err(AppError::bad_request(
+            "On-demand embedding sync requires OKF_EMBED_LISTEN_CHANNEL, OKF_EMBED_ENDPOINT, \
+             OKF_EMBED_MODEL, and OKF_PG_WRITER_URL.",
+        ));
+    };
+    trigger.notify_one();
+    eprintln!(
+        "pgokf-web: {} triggered an on-demand embedding sync",
+        person.actor()
+    );
+    Ok(AdminTab::Settings.redirect_with("Embedding sync triggered."))
 }
 
 #[derive(Debug, Deserialize)]
@@ -10655,6 +10685,7 @@ mod tests {
             builds: tokio::sync::Semaphore::new(MAX_PLUGIN_BUILDS),
             stores: crate::store::Stores::default(),
             embedder: None,
+            embed_sync_trigger: None,
             producer: None,
             catalog_name: "test".to_owned(),
             tenant: None,
@@ -11365,6 +11396,89 @@ mod tests {
             .await
             .expect("the body reads");
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn admin_embeddings_sync_enforces_admin_csrf_and_triggers_notify() {
+        // 1. Disabled trigger returns 400 Bad Request for an admin.
+        let mut disabled_app = test_app(Some(crate::db::dead_db()));
+        disabled_app.auth = header_auth();
+        let disabled_router = router(Arc::new(disabled_app));
+        let response = disabled_router
+            .oneshot(admin_request("POST", "/admin/embeddings/sync", None))
+            .await
+            .expect("router answers");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Enabled trigger: non-admin is refused (403), cross-origin CSRF is refused (403),
+        //    and same-origin admin redirects and wakes the Notify trigger.
+        let trigger = Arc::new(tokio::sync::Notify::new());
+        let mut enabled_app = test_app(Some(crate::db::dead_db()));
+        enabled_app.auth = header_auth();
+        enabled_app.embed_sync_trigger = Some(Arc::clone(&trigger));
+        let app_router = router(Arc::new(enabled_app));
+
+        let viewer_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/admin/embeddings/sync")
+            .header("x-user", "viewer")
+            .header("x-groups", "readers")
+            .body(Body::empty())
+            .expect("viewer request builds");
+        let viewer_resp = app_router
+            .clone()
+            .oneshot(viewer_req)
+            .await
+            .expect("router answers viewer");
+        assert_eq!(viewer_resp.status(), StatusCode::FORBIDDEN);
+
+        let csrf_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/admin/embeddings/sync")
+            .header("host", "catalog.internal")
+            .header("origin", "https://evil.example")
+            .header("x-user", "operator")
+            .header("x-groups", "admins")
+            .body(Body::empty())
+            .expect("csrf request builds");
+        let csrf_resp = app_router
+            .clone()
+            .oneshot(csrf_req)
+            .await
+            .expect("router answers csrf");
+        assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+        let waiter = tokio::spawn({
+            let trigger = Arc::clone(&trigger);
+            async move { trigger.notified().await }
+        });
+        tokio::task::yield_now().await;
+
+        let ok_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/admin/embeddings/sync")
+            .header("host", "catalog.internal")
+            .header("origin", "https://catalog.internal")
+            .header("x-user", "operator")
+            .header("x-groups", "admins")
+            .body(Body::empty())
+            .expect("admin request builds");
+        let ok_resp = app_router
+            .oneshot(ok_req)
+            .await
+            .expect("router answers admin");
+        assert_eq!(ok_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/admin/settings?notice=Embedding%20sync%20triggered.")
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("on-demand trigger fired")
+            .expect("waiter completed");
     }
 
     #[tokio::test]

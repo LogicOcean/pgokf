@@ -21,14 +21,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
-blake3.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
-pgokf-companion = { version = "=0.8.0", path = "../pgokf-companion", features = ["embeddings"] }
+pgokf-companion = { version = "=0.8.0", path = "../pgokf-companion", features = [
+    "embeddings",
+    "embeddings-sync",
+] }
 pgokf-pgconn = { version = "=0.8.0", path = "../pgokf-pgconn" }
-serde.workspace = true
-serde_json.workspace = true
 tokio = { version = "1.40", features = ["macros", "rt-multi-thread"] }
-tokio-postgres = "0.7"
 
 [lints]
 workspace = true

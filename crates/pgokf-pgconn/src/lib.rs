@@ -44,10 +44,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::{Client, Config, NoTls, Socket};
+use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Notification, Socket};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 mod pool;
@@ -123,6 +124,91 @@ pub async fn connect(database_url: &str, force_tls: bool) -> Result<(Client, Joi
         spawn_connection(&config, tls).await
     } else {
         spawn_connection(&config, NoTls).await
+    }
+}
+
+/// Bounded notification queue size for [`connect_listener`]. Coalescing full
+/// bursts avoids back-pressuring the PostgreSQL protocol loop while callers
+/// reconcile current state on wakeup.
+const LISTENER_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum length of a PostgreSQL `LISTEN`/`NOTIFY` channel identifier.
+const MAX_LISTEN_CHANNEL_LEN: usize = 63;
+
+/// Validate that `channel` is a safe unquoted PostgreSQL identifier suitable
+/// for `LISTEN <channel>` (matching `pgokf`'s `notify_channel` validation).
+///
+/// # Errors
+///
+/// Returns an error if `channel` is empty, longer than 63 bytes, does not start
+/// with an ASCII letter or underscore, or contains non-identifier characters.
+pub fn validate_listen_channel(channel: &str) -> Result<()> {
+    if channel.is_empty() || channel.len() > MAX_LISTEN_CHANNEL_LEN {
+        bail!(
+            "listen channel must be between 1 and {MAX_LISTEN_CHANNEL_LEN} ASCII identifier bytes"
+        );
+    }
+    let mut bytes = channel.bytes();
+    let Some(first) = bytes.next() else {
+        bail!("listen channel must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        bail!(
+            "listen channel '{channel}' must be a safe PostgreSQL identifier \
+             ([A-Za-z_][A-Za-z0-9_]*)"
+        );
+    }
+    Ok(())
+}
+
+/// Subscribe a connection created by [`connect_listener`] to a validated
+/// PostgreSQL `LISTEN`/`NOTIFY` channel using static SQL and a bound parameter.
+///
+/// # Errors
+///
+/// Returns an error if `channel` is not a valid PostgreSQL identifier or if
+/// subscribing fails.
+pub async fn listen(client: &Client, channel: &str) -> Result<()> {
+    validate_listen_channel(channel)?;
+    client
+        .execute(
+            "SELECT pg_catalog.set_config('pgokf.listen_channel', $1, false)",
+            &[&channel],
+        )
+        .await
+        .context("setting pgokf.listen_channel")?;
+    client
+        .batch_execute(
+            "DO $$ BEGIN EXECUTE pg_catalog.format('LISTEN %I', pg_catalog.current_setting('pgokf.listen_channel')); END $$;",
+        )
+        .await
+        .with_context(|| format!("subscribing to PostgreSQL channel '{channel}'"))?;
+    Ok(())
+}
+
+/// Connect to PostgreSQL and forward asynchronous `LISTEN`/`NOTIFY` messages on
+/// the returned channel until the connection closes.
+///
+/// Uses the same TLS and TCP keepalive policy as [`connect`].
+///
+/// # Errors
+///
+/// Returns an error if the connection string cannot be parsed, the TLS trust
+/// store cannot be built, or the connection cannot be established.
+pub async fn connect_listener(
+    database_url: &str,
+    force_tls: bool,
+) -> Result<(Client, mpsc::Receiver<Notification>, JoinHandle<()>)> {
+    let (cleaned_url, sslrootcert) = extract_sslrootcert(database_url);
+    let config = connection_config(&cleaned_url, force_tls)?;
+
+    if should_use_tls(config.get_ssl_mode(), force_tls) {
+        let tls = rustls_connector_with_ca(sslrootcert.as_deref())?;
+        spawn_listener_connection(&config, tls).await
+    } else {
+        spawn_listener_connection(&config, NoTls).await
     }
 }
 
@@ -310,6 +396,40 @@ where
     Ok((client, handle))
 }
 
+async fn spawn_listener_connection<T>(
+    config: &Config,
+    tls: T,
+) -> Result<(Client, mpsc::Receiver<Notification>, JoinHandle<()>)>
+where
+    T: MakeTlsConnect<Socket>,
+    T::Stream: Send + 'static,
+    T::TlsConnect: Send,
+    <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+{
+    let (client, mut connection) = config
+        .connect(tls)
+        .await
+        .context("connecting to PostgreSQL")?;
+    let (tx, rx) = mpsc::channel(LISTENER_CHANNEL_CAPACITY);
+    let handle = tokio::spawn(async move {
+        while let Some(message) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            match message {
+                Ok(AsyncMessage::Notification(notification)) => {
+                    // Non-blocking send: a burst of notifications coalesces
+                    // without ever stalling the PostgreSQL protocol driver.
+                    let _ = tx.try_send(notification);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("pgokf: PostgreSQL listener connection error: {error}");
+                    break;
+                }
+            }
+        }
+    });
+    Ok((client, rx, handle))
+}
+
 /// Build a `rustls` TLS connector that verifies the server certificate against
 /// the platform trust store.
 ///
@@ -456,6 +576,16 @@ mod tests {
 
         // Assert
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn validate_listen_channel_accepts_safe_identifiers_and_rejects_unsafe() {
+        assert!(validate_listen_channel("pgokf_changes").is_ok());
+        assert!(validate_listen_channel("_events_1").is_ok());
+        assert!(validate_listen_channel("").is_err());
+        assert!(validate_listen_channel("1bad").is_err());
+        assert!(validate_listen_channel("pgokf; DROP TABLE x").is_err());
+        assert!(validate_listen_channel(&"a".repeat(64)).is_err());
     }
 
     #[tokio::test]

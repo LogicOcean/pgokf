@@ -175,8 +175,9 @@ pub(crate) struct Cli {
     pub statement_timeout_ms: u64,
 
     /// Base URL of an OpenAI-compatible embeddings server (without
-    /// `/v1/embeddings`). When set together with `--embed-model`, the search
-    /// page offers semantic and hybrid modes by embedding the query here.
+    /// `/v1/embeddings`), or a full Azure `OpenAI` / Microsoft Foundry
+    /// embeddings URL. When set together with `--embed-model`, the search page
+    /// offers semantic and hybrid modes by embedding the query here.
     #[arg(long, env = "OKF_EMBED_ENDPOINT")]
     pub embed_endpoint: Option<String>,
 
@@ -185,9 +186,44 @@ pub(crate) struct Cli {
     #[arg(long, env = "OKF_EMBED_MODEL")]
     pub embed_model: Option<String>,
 
-    /// Bearer token for the embeddings endpoint, when it needs one.
+    /// Authentication strategy for the embeddings endpoint: `auto` (default),
+    /// `none`, `api-key`, or `azure-managed-identity`.
+    #[arg(long, env = "OKF_EMBED_AUTH")]
+    pub embed_auth: Option<String>,
+
+    /// Bearer / API key for the embeddings endpoint, when it needs one.
     #[arg(long, env = "OKF_EMBED_API_KEY", hide_env_values = true)]
     pub embed_api_key: Option<String>,
+
+    /// Optional Azure User-Assigned Managed Identity client ID for Microsoft
+    /// Foundry / Azure `OpenAI` Entra ID authentication.
+    #[arg(long, env = "OKF_EMBED_AZURE_CLIENT_ID")]
+    pub embed_azure_client_id: Option<String>,
+
+    /// Optional Matryoshka `dimensions` override sent in embedding requests
+    /// (for example `1536` with `text-embedding-3-large` to stay under
+    /// pgvector's 2000-dimension HNSW cap).
+    #[arg(long, env = "OKF_EMBED_DIMENSIONS")]
+    pub embed_dimensions: Option<usize>,
+
+    /// Event-driven catalog embedding sync: `PostgreSQL` `LISTEN`/`NOTIFY`
+    /// channel matching `pgokf`'s `notify_channel` setting (e.g.
+    /// `pgokf_changes`). When set alongside `--writer-url`, `--embed-endpoint`,
+    /// and `--embed-model`, `pgokf-web` reconciles embeddings automatically
+    /// whenever the catalog updates (adds, edits, removals, refreshes) and on
+    /// demand from Admin -> Settings, with zero polling cadence.
+    #[arg(long, env = "OKF_EMBED_LISTEN_CHANNEL")]
+    pub embed_listen_channel: Option<String>,
+
+    /// Concepts embedded per HTTP request when update-driven embedding sync is
+    /// enabled.
+    #[arg(long, env = "OKF_EMBED_BATCH", default_value_t = 32)]
+    pub embed_batch_size: usize,
+
+    /// Maximum characters of `title + description + body_text` sent per concept
+    /// when update-driven embedding sync is enabled.
+    #[arg(long, env = "OKF_EMBED_MAX_CHARS", default_value_t = 8000)]
+    pub embed_max_chars: usize,
 
     /// Base URL of the repository-registry producer service's admin API
     /// (without `/admin/...`). Together with the `OKF_PRODUCER_ADMIN_TOKEN`
@@ -307,7 +343,10 @@ impl Cli {
         self.tenant = pgokf_companion::cli::non_empty(self.tenant);
         self.embed_endpoint = pgokf_companion::cli::non_empty(self.embed_endpoint);
         self.embed_model = pgokf_companion::cli::non_empty(self.embed_model);
+        self.embed_auth = pgokf_companion::cli::non_empty(self.embed_auth);
         self.embed_api_key = pgokf_companion::cli::non_empty(self.embed_api_key);
+        self.embed_azure_client_id = pgokf_companion::cli::non_empty(self.embed_azure_client_id);
+        self.embed_listen_channel = pgokf_companion::cli::non_empty(self.embed_listen_channel);
         self.producer_admin_url = pgokf_companion::cli::non_empty(self.producer_admin_url);
         self.producer_admin_token = pgokf_companion::cli::non_empty(self.producer_admin_token);
         self.title = pgokf_companion::cli::non_empty(self.title);
@@ -324,6 +363,31 @@ impl Cli {
         }
         if self.embed_endpoint.is_some() != self.embed_model.is_some() {
             bail!("--embed-endpoint and --embed-model must be given together");
+        }
+        if self.embed_dimensions == Some(0) {
+            bail!("--embed-dimensions must be at least 1");
+        }
+        if self.embed_batch_size == 0 {
+            bail!("--embed-batch-size must be at least 1");
+        }
+        if self.embed_max_chars == 0 {
+            bail!("--embed-max-chars must be at least 1");
+        }
+        if self.embed_endpoint.is_some() {
+            pgokf_companion::embeddings::EmbedAuth::from_config(
+                self.embed_auth.as_deref(),
+                self.embed_api_key.clone(),
+                self.embed_azure_client_id.clone(),
+            )?;
+        }
+        if let Some(channel) = self.embed_listen_channel.as_deref() {
+            pgokf_pgconn::validate_listen_channel(channel)?;
+            if self.embed_endpoint.is_none() || self.embed_model.is_none() {
+                bail!("--embed-listen-channel requires --embed-endpoint and --embed-model");
+            }
+            if self.writer_url.is_none() {
+                bail!("--embed-listen-channel requires --writer-url (OKF_PG_WRITER_URL)");
+            }
         }
         if self.producer_admin_url.is_some() != self.producer_admin_token.is_some() {
             bail!(
@@ -473,6 +537,51 @@ mod tests {
 
         // Assert
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn validate_checks_foundry_embed_and_listen_options() {
+        // Listen channel needs embed endpoint/model and writer URL.
+        assert!(
+            parse(&["--embed-listen-channel", "pgokf_changes"])
+                .normalized()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            parse(&[
+                "--embed-endpoint",
+                "https://pgokf-dev-eus2-ai-01.cognitiveservices.azure.com/openai/deployments/text-embedding-3-large/embeddings?api-version=2024-06-01",
+                "--embed-model",
+                "text-embedding-3-large",
+                "--embed-auth",
+                "azure-managed-identity",
+                "--embed-azure-client-id",
+                "00000000-0000-0000-0000-000000000001",
+                "--embed-dimensions",
+                "1536",
+                "--embed-listen-channel",
+                "pgokf_changes",
+                "--writer-url",
+                "postgresql://okf_writer@localhost/okf",
+            ])
+            .normalized()
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "--embed-endpoint",
+                "http://embed:8080",
+                "--embed-model",
+                "m",
+                "--embed-dimensions",
+                "0",
+            ])
+            .normalized()
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

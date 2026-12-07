@@ -200,6 +200,33 @@ fn catalog_generation_of(bundle_id: i64) -> Result<i64, CatalogError> {
     .ok_or_else(|| unknown_bundle_error(bundle_id))
 }
 
+/// Emit the opt-in `LISTEN`/`NOTIFY` announcement for a bundle lifecycle
+/// mutation (`unregister_bundle`, `enable_bundle`, `disable_bundle`,
+/// `retire_bundle`, `unretire_bundle`), matching the sync engine's
+/// `notify_channel` convention. No-op when `notify_channel` is empty.
+fn emit_lifecycle_notification(
+    bundle_id: i64,
+    operation: &'static str,
+    event_id: i64,
+) -> Result<(), CatalogError> {
+    let Some(channel) = crate::catalog::config::notify_channel()? else {
+        return Ok(());
+    };
+    Spi::run_with_args(
+        "SELECT pg_catalog.pg_notify($1, pg_catalog.jsonb_build_object(
+             'bundle_id', $2::bigint,
+             'op', $3::text,
+             'event_id', $4::bigint)::text)",
+        &[
+            channel.into(),
+            bundle_id.into(),
+            operation.into(),
+            event_id.into(),
+        ],
+    )
+    .map_err(|error| spi_error("failed to emit lifecycle notification", &error))
+}
+
 /// Commit the durable outbox event for a bundle state mutation and evaluate
 /// the enabled freshness dependencies sourced at this bundle against it, in
 /// this transaction (the caller holds the bundle advisory lock).
@@ -231,6 +258,7 @@ fn emit_state_change_event(
         false,
         None,
     )?;
+    emit_lifecycle_notification(bundle_id, operation, event_id)?;
     Ok(event_id)
 }
 
@@ -345,6 +373,7 @@ fn unregister_bundle_impl(bundle_id: i64) -> Result<BundleInfo, CatalogError> {
         retention_days,
         Some(event_id),
     )?;
+    emit_lifecycle_notification(bundle_id, "unregister_bundle", event_id)?;
     Ok(removed)
 }
 
@@ -649,6 +678,7 @@ fn purge_retired_impl(older_than: Interval) -> Result<i64, CatalogError> {
                 retention_days,
                 Some(event_id),
             )?;
+            emit_lifecycle_notification(bundle_id, "purge_bundle", event_id)?;
             purged += 1;
         }
     }

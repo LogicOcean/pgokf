@@ -292,6 +292,21 @@ pub(super) fn tables(
     ))
 }
 
+/// `pgokf_pgconn::listen` subscribes to a validated channel name using
+/// `pg_catalog.format('LISTEN %I', pg_catalog.current_setting('pgokf.listen_channel'))`.
+/// Token equality closes its dynamic SQL construction language.
+pub(super) fn listen_channel_body(source: &str) -> bool {
+    const BODY: &str = r"
+BEGIN
+    EXECUTE pg_catalog.format('LISTEN %I', pg_catalog.current_setting('pgokf.listen_channel'));
+END
+";
+    let tokens = |sql| {
+        crate::sql::lex(sql).map(|tokens| tokens.iter().map(super::normalized).collect::<Vec<_>>())
+    };
+    matches!((tokens(source), tokens(BODY)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// This trigger builds only quoted configuration-column assignments, then binds
 /// NEW as a value. Token equality closes its variable SQL construction language.
 pub(super) fn config_restore_body(source: &str) -> bool {
@@ -430,6 +445,15 @@ mod tests {
         );
         assert!(adoption_queries(&good.replace("ADD FUNCTION %s", "DROP FUNCTION %s")).is_err());
         assert!(!config_restore_body("BEGIN EXECUTE unknown_sql; END"));
+        assert!(listen_channel_body(
+            "BEGIN EXECUTE pg_catalog.format('LISTEN %I', pg_catalog.current_setting('pgokf.listen_channel')); END"
+        ));
+        assert!(!listen_channel_body(
+            "BEGIN EXECUTE pg_catalog.format('DROP TABLE %I', pg_catalog.current_setting('pgokf.listen_channel')); END"
+        ));
+        assert!(!listen_channel_body(
+            "BEGIN EXECUTE pg_catalog.format('LISTEN %I', pg_catalog.current_setting('other.setting')); END"
+        ));
     }
     #[test]
     fn quoting_contract_requires_signature() {

@@ -6,11 +6,19 @@ location: <azure-region>
 identity:
   type: UserAssigned
   userAssignedIdentities:
+    # Platform identity (ACR pull + Key Vault secret refs): keep lifecycle=None below so app code cannot mint its tokens.
     /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>: {}
+    # Optional dedicated narrow identity (Cognitive Services OpenAI User only) for Microsoft Foundry embeddings.
+    # /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<embed-identity-name>: {}
 properties:
   environmentId: /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.App/managedEnvironments/<environment-name>
   configuration:
     activeRevisionsMode: Single
+    identitySettings:
+      - identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<identity-name>
+        lifecycle: None
+      # - identity: /subscriptions/<subscription-id>/resourceGroups/<identity-resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<embed-identity-name>
+      #   lifecycle: Main
     ingress:
       external: true
       targetPort: 8080
@@ -98,13 +106,23 @@ properties:
             secretRef: session-secret
           - name: OKF_WEB_OIDC_CLIENT_SECRET
             secretRef: oidc-client-secret
-          # Optional: Azure OpenAI query embedding for semantic/hybrid search.
+          # Optional: Microsoft Foundry / Azure OpenAI embeddings for semantic/hybrid search.
           # - name: OKF_EMBED_ENDPOINT
-          #   value: https://<aoai-resource>.openai.azure.com/openai/deployments/<deployment>/embeddings?api-version=2024-06-01
+          #   value: https://<foundry-resource>.cognitiveservices.azure.com/openai/deployments/text-embedding-3-large/embeddings?api-version=2024-06-01
           # - name: OKF_EMBED_MODEL
-          #   value: <deployment>
-          # - name: OKF_EMBED_API_KEY
-          #   secretRef: embed-api-key
+          #   value: text-embedding-3-large
+          # - name: OKF_EMBED_DIMENSIONS
+          #   value: '1536'
+          # - name: OKF_EMBED_AUTH
+          #   value: azure-managed-identity
+          # - name: OKF_EMBED_AZURE_CLIENT_ID
+          #   value: <embed-uami-client-id>
+          # Optional: enable in-process LISTEN/NOTIFY update-driven vectorization ONLY when
+          # running a single web replica (minReplicas: 1, maxReplicas: 1). For multi-replica
+          # web deployments, run the standalone `pgokf-embed --listen` app instead to avoid
+          # duplicate Foundry calls across replicas.
+          # - name: OKF_EMBED_LISTEN_CHANNEL
+          #   value: pgokf_changes
         resources:
           cpu: 0.5
           memory: 1Gi

@@ -20,7 +20,7 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1.0"
-tokio = { version = "1.40", features = ["rt"] }
+tokio = { version = "1.40", features = ["rt", "sync"] }
 tokio-postgres = "0.7"
 # The pool behind every long-running companion's catalog connections: it
 # replaces a connection the server closed instead of handing it out again.

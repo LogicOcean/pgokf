@@ -78,7 +78,7 @@
       "executable": false
     },
     "Cargo.lock": {
-      "sha256": "e4f70b6c299a16985891429f8633c92a9460639c5065717c283818f6e77e25bd",
+      "sha256": "8d33d5ce8f47978d08607b3031883fa4bedd8eb95e1c32c0c9dffcb4d40f0e67",
       "executable": false
     },
     "Cargo.toml": {
@@ -106,7 +106,7 @@
       "executable": false
     },
     "THIRD-PARTY-NOTICES.txt": {
-      "sha256": "aa9cc75b2ed6bbb7ecd40ba8a1a81f1a9649d2caed111b669ed1dcbfcfca62d7",
+      "sha256": "903d78f933ae1f4b9fdae32f0a54c9208ade663336972e45a1714b6979c3669b",
       "executable": false
     },
     "about.hbs": {
@@ -286,7 +286,7 @@
       "executable": false
     },
     "crates/extension/src/catalog/admin.rs": {
-      "sha256": "669cdaf260ea0dee9e080e5b2331ebf5a587fa4b39e7b583ff12f759d3d3ed84",
+      "sha256": "eaa47806b3263e58b58bfbb8ebf1fbee83859f4bc2b05ca890196a4220832716",
       "executable": false
     },
     "crates/extension/src/catalog/audit.rs": {
@@ -306,7 +306,7 @@
       "executable": false
     },
     "crates/extension/src/catalog/config.rs": {
-      "sha256": "133925f4a9e26455cbe2182bd78db6b43d1bf34ea1fc12aef923f4bdd78660cd",
+      "sha256": "a1d0797854f8ac240f5b6977918d1dcd299b77757afb9ce399fb8dd2c0669cb3",
       "executable": false
     },
     "crates/extension/src/catalog/content.rs": {
@@ -546,19 +546,23 @@
       "executable": false
     },
     "crates/pgokf-companion/Cargo.toml": {
-      "sha256": "76a0a99a917f0b6a5e335204abfe04935e459aeb6d050d87cb0aa4a09cddfdb7",
+      "sha256": "c924be9946864b8f366d68d673a306583395012aa5e3ac892828e7c40aff1690",
       "executable": false
     },
     "crates/pgokf-companion/src/documents.rs": {
       "sha256": "6950c1a5fc63342aa39093211c38dcda00fc1ca950e867fe183f410652b1baac",
       "executable": false
     },
+    "crates/pgokf-companion/src/embed_sync.rs": {
+      "sha256": "4bcba43ccc43174fd5ba4eeff99a501c33a78492d2dd84d3cd9ab72dc8fe7d0c",
+      "executable": false
+    },
     "crates/pgokf-companion/src/embeddings.rs": {
-      "sha256": "53297db2e6faca7e8ac5fdcc04eb1e7c26e393ca1a3dc794300b4cc396a29c51",
+      "sha256": "10375ff425c09278749905a71be6ec373b1e400fd3d470e35bc676527432d5f8",
       "executable": false
     },
     "crates/pgokf-companion/src/lib.rs": {
-      "sha256": "039fb49bb6c88e327bdcb1990e950345b78538b7163dabcd5e037b861ab0f378",
+      "sha256": "6f56d7dc853c3ba212187711c20eea909a07e45850de94d8b3a655d857a7c8fe",
       "executable": false
     },
     "crates/pgokf-companion/src/mcp_token.rs": {
@@ -646,19 +650,15 @@
       "executable": false
     },
     "crates/pgokf-embed/Cargo.toml": {
-      "sha256": "49154e18849cdc5690ececa939c0b0e34f0bde649c79389ff1b989bae6492023",
+      "sha256": "a6acd1bfd57eb6603c05ada1edb7e03e8ff0348fc7fda5d962f7028b5afe5046",
       "executable": false
     },
     "crates/pgokf-embed/README.md": {
-      "sha256": "534d31c23540e2018d39674620536e58b05b39b091032ae564574fe6131e2c64",
-      "executable": false
-    },
-    "crates/pgokf-embed/src/db.rs": {
-      "sha256": "cb61191acd4a185d73c14bdda0addf6e51dbd30b353effdec875734e5e35a31c",
+      "sha256": "14b40805fd4e2b8e237c958b33de0d259cfbb4437403cef6241a7dfe9e0a2840",
       "executable": false
     },
     "crates/pgokf-embed/src/main.rs": {
-      "sha256": "090d08953db29fdc66f7b0a2a19bfd3eac7bf9f6576969ea9ec3882dfdea7548",
+      "sha256": "49deb4db37e929c32264bb8054df8205d80baced1ddd7bd2dbf29c387e39c505",
       "executable": false
     },
     "crates/pgokf-ingest/Cargo.toml": {
@@ -746,11 +746,11 @@
       "executable": false
     },
     "crates/pgokf-pgconn/Cargo.toml": {
-      "sha256": "ba25bb30d8bede22561c54b4d382113daf5fb8fb72f625942c7c0e2535ddedaa",
+      "sha256": "d988ab66a6b5ddc7988ae622d21a92b95bb56a8ba341d24b99742ef3e46713fe",
       "executable": false
     },
     "crates/pgokf-pgconn/src/lib.rs": {
-      "sha256": "fc57015df81dd724d55d76325d3e4b53593dbbebbda96f0f0d62c01c53c3c39b",
+      "sha256": "c51fa385d4612015b59bca121718e57fd0a92c648107a4e46ea78773b1f3ca05",
       "executable": false
     },
     "crates/pgokf-pgconn/src/pool.rs": {
@@ -922,11 +922,11 @@
       "executable": false
     },
     "crates/pgokf-verifier/src/positional.rs": {
-      "sha256": "4e93fae165c4f328c8a8409e9871dadb806ed712a96e4c75aaecb70f2ba4f652",
+      "sha256": "6604b41e10504523408cdf2b093165dd5f3579b5e7ed59e3f0a669fa8d25c0d2",
       "executable": false
     },
     "crates/pgokf-verifier/src/positional_builders.rs": {
-      "sha256": "532dbafe235a5fae4138b2ebff2db4ea96f0f1342d9df79270c9b42b5eb7bea3",
+      "sha256": "5250254139d62597d7f8b81194b0ff7e92483d1e01c389a8a685a0e79cd70130",
       "executable": false
     },
     "crates/pgokf-verifier/src/postgres_pin.rs": {
@@ -1082,11 +1082,11 @@
       "executable": false
     },
     "crates/pgokf-web/Cargo.toml": {
-      "sha256": "3579555a9d11fce0f346fb695871dd7a8ba0b9b1588077a0da20e49c06511311",
+      "sha256": "f36f38c31caa30fd15e6b968fee7168f7eb82f39ec368d22225c09832e3406aa",
       "executable": false
     },
     "crates/pgokf-web/README.md": {
-      "sha256": "a2a3a2179ee75caf39885b16c20588763347f250c7669973393e63484965e46d",
+      "sha256": "b3db12b2927853fe8997d85354f1276f9a6c79adf4a1b8567f20637afe6763cd",
       "executable": false
     },
     "crates/pgokf-web/src/auth.rs": {
@@ -1094,7 +1094,7 @@
       "executable": false
     },
     "crates/pgokf-web/src/config.rs": {
-      "sha256": "0d288d9a64406294204ee81f65e99b66f01517e4710c58dd889814000e6530f8",
+      "sha256": "4ac2a193c257abb20a3b5f6d9dcc5937a11f46ffa5dd1aa0447287b39dc7f438",
       "executable": false
     },
     "crates/pgokf-web/src/db.rs": {
@@ -1110,7 +1110,7 @@
       "executable": false
     },
     "crates/pgokf-web/src/main.rs": {
-      "sha256": "6669c08be23124de6a386145fb630499b6fec903102148f481435e5b1b667513",
+      "sha256": "d859d96f22cade6551865bd3b7a7bd9e6e810c96b95dfa29eb81c03442cba414",
       "executable": false
     },
     "crates/pgokf-web/src/markdown.rs": {
@@ -1138,7 +1138,7 @@
       "executable": false
     },
     "crates/pgokf-web/src/routes.rs": {
-      "sha256": "83274b8c2a735b09c717afb8bb348dada72293e31c8eea698bd93a29ef107522",
+      "sha256": "346ddf6fe21259965de71394eb2d0647a3f661acc41aa061557a9fcd605ad4bf",
       "executable": false
     },
     "crates/pgokf-web/src/seal.rs": {
@@ -1350,7 +1350,7 @@
       "executable": false
     },
     "crates/pgokf-web/templates/admin/settings.html": {
-      "sha256": "ba8290aad8020aa20638ef44cdaa11ba2ecbdbb87815e0d0cdb7d3508737f33b",
+      "sha256": "0efe3763b3c5677fb679c3de34d7e410e7c8e04901519c6b27f27ff8839abc71",
       "executable": false
     },
     "crates/pgokf-web/templates/admin/tokens.html": {
@@ -1494,7 +1494,7 @@
       "executable": false
     },
     "deploy/azure-container-apps/pgokf-embed.yaml.example": {
-      "sha256": "77003846278d5b7064d2a930b31e9b8f123716a7bb3c153f7918269843127f41",
+      "sha256": "50f237dea2e05db9085e61921f698a2088cc7c254c5d00861049e59c2177d9d2",
       "executable": false
     },
     "deploy/azure-container-apps/pgokf-mcp.yaml.example": {
@@ -1502,7 +1502,7 @@
       "executable": false
     },
     "deploy/azure-container-apps/pgokf-web.yaml.example": {
-      "sha256": "bd9440139d40149957523bfbc274f7c7ca900e4404df3b355da0bf136c7ae5ed",
+      "sha256": "e944b1d0a0e03555887c12e1e9083d644741741ec6fc0a7edb2c32ac70af46a8",
       "executable": false
     },
     "deploy/compose/.env.example": {
@@ -1703,6 +1703,26 @@
     },
     "openspec/changes/archive/.gitkeep": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "executable": false
+    },
+    "openspec/changes/foundry-update-driven-embeddings/.openspec.yaml": {
+      "sha256": "c9658ff01ea200222055d94243e573d3c74ea9e8b35ad3ebedd3d4b8bf61e7b5",
+      "executable": false
+    },
+    "openspec/changes/foundry-update-driven-embeddings/design.md": {
+      "sha256": "098942cff36fe9fb9575318b095979e71ca00b22abb3053ecd6882e0a697df8a",
+      "executable": false
+    },
+    "openspec/changes/foundry-update-driven-embeddings/proposal.md": {
+      "sha256": "571164712eae8aac8bf962444f8c98272c9c580f300abefaf1524a6279b0cf50",
+      "executable": false
+    },
+    "openspec/changes/foundry-update-driven-embeddings/specs/embeddings/foundry-update-sync/spec.md": {
+      "sha256": "6864bade46e7f77a7df8ad9993a6a71ada7c92343f66bfef6b8ee8268b6553b9",
+      "executable": false
+    },
+    "openspec/changes/foundry-update-driven-embeddings/tasks.md": {
+      "sha256": "3769be4429b72b7078ecc771174ac61454b20b1fcb2e61979940e5c9bca1b5a9",
       "executable": false
     },
     "openspec/config.yaml": {
@@ -2638,11 +2658,11 @@
       "executable": false
     },
     "tests/mcp-golden/http-admin-tools-call-build_workspace_plugin.json": {
-      "sha256": "62df9b84f0a281095ceee8bc53ad96c344fc05d4042ba698201194ec4ce3f25f",
+      "sha256": "20ab2b02baf33ce6fc77580c42fa52ba40ed7a21134ef54475b7d927a5b9ae2f",
       "executable": false
     },
     "tests/mcp-golden/http-admin-tools-call-check_workspace_plugin_freshness.json": {
-      "sha256": "351cddfc5c228535279462250351cdc176935258ded40f2aab40c92bafe51ce0",
+      "sha256": "f230d4dbf3b7c1a3b8672158db75f146ad3383384fe53bf77d26af1d3ac95ddd",
       "executable": false
     },
     "tests/mcp-golden/http-admin-tools-call-concept_neighbors.json": {
@@ -2694,11 +2714,11 @@
       "executable": false
     },
     "tests/mcp-golden/http-builder-tools-call-build_workspace_plugin.json": {
-      "sha256": "4fcb336cf165d228f5fdb28e0d96159759d80667c80e055f1e13f1e0c8e5b6ef",
+      "sha256": "421c15376286ac21c4752792d7d44942ed14665b3c0dda35d46644ba329960f8",
       "executable": false
     },
     "tests/mcp-golden/http-builder-tools-call-check_workspace_plugin_freshness.json": {
-      "sha256": "41cfa6dc8e2828c43e03a052dc49899ffd9b3e30017cb564dd6fecc5a4a6d407",
+      "sha256": "e1cb9c74a14a6941b95cd11eeec3f6b0befeb03ece80f29863d46e6a073027a7",
       "executable": false
     },
     "tests/mcp-golden/http-builder-tools-call-concept_neighbors.json": {
@@ -2742,7 +2762,7 @@
       "executable": false
     },
     "tests/mcp-golden/http-reader-tools-call-check_workspace_plugin_freshness.json": {
-      "sha256": "51c02db993c329d8183ecdd3a213f37f119aa52e744819f84d709b1037f2308c",
+      "sha256": "dd252e6ee38184cfef86681c8aabc4a4841429986ede47f9e4f56b33c3499d27",
       "executable": false
     },
     "tests/mcp-golden/http-reader-tools-call-concept_neighbors.json": {
@@ -2774,11 +2794,11 @@
       "executable": false
     },
     "tests/mcp-golden/http-writer-tools-call-build_workspace_plugin.json": {
-      "sha256": "cfc6f0e2bf3542631c0f03ab6492e61486bba759061f1a147423413181169193",
+      "sha256": "9fe0d4d28678429b3b092e68e4630da376b3e554fc012125194db5b8d74de567",
       "executable": false
     },
     "tests/mcp-golden/http-writer-tools-call-check_workspace_plugin_freshness.json": {
-      "sha256": "1a2aaecaa39114237dd9e87570284e2b3af2f450cdad8fcb06e7633b51ec79fc",
+      "sha256": "5844790f3a2d73c4d2d5e843a3e76bcb7b16fa4c9056856f90f11cb1fac7a907",
       "executable": false
     },
     "tests/mcp-golden/http-writer-tools-call-concept_neighbors.json": {
@@ -2838,11 +2858,11 @@
       "executable": false
     },
     "tests/mcp-golden/stdio-tools-call-build_workspace_plugin.json": {
-      "sha256": "eec33b97ba0d9e5232fa394913fa7f33c5a3f2e781010c139b3bdca825ee2631",
+      "sha256": "ac5981a09b07fd77f47dfee7b1026b048365559e8521cafd5137a612e0f072ae",
       "executable": false
     },
     "tests/mcp-golden/stdio-tools-call-check_workspace_plugin_freshness.json": {
-      "sha256": "40b74f0af55e040bc45efe0f357cddac68bb207a0ca26534d857a7544485527a",
+      "sha256": "fab94b5e3e92d68b5edde4a521d93e91581573a6e1b2f2ea753ef545cb29a1a1",
       "executable": false
     },
     "tests/mcp-golden/stdio-tools-call-concept_neighbors.json": {

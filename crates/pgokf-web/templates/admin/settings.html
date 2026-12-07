@@ -1,5 +1,14 @@
 {% extends "admin/layout.html" %}
 {% block admin %}
+{% if embed_sync_enabled %}
+<section class="panel">
+  <div class="panel-head"><h2>Embeddings</h2></div>
+  <p class="muted small">Embeddings reconcile automatically on catalog updates (additions, edits, removals, and bundle changes) with no polling cadence. Trigger a pass immediately if you changed the embedding policy.</p>
+  <form method="post" action="/admin/embeddings/sync" data-once>
+    <button type="submit" class="btn">Sync embeddings now</button>
+  </form>
+</section>
+{% endif %}
 <section class="panel">
   <div class="panel-head"><h2>Catalog settings</h2></div>
   <p class="muted small">Read from <code>pgokf.get_config()</code>. They are changed by a database admin, for example <code>SELECT pgokf.set_config('store_source', 'true')</code>; the UI's writer role cannot.</p>
