@@ -246,7 +246,24 @@ pub(crate) struct Cli {
     /// database name from the connection string).
     #[arg(long, env = "OKF_WEB_TITLE")]
     pub title: Option<String>,
+
+    /// Optional URL of a parent portal shown as a return link in the top bar
+    /// (`https://` or `http://`). Unset, no portal link is rendered.
+    #[arg(long, env = "OKF_WEB_PORTAL_URL")]
+    pub portal_url: Option<String>,
+
+    /// Optional label for the `--portal-url` return link (defaults to `Back`
+    /// when `--portal-url` is set).
+    #[arg(long, env = "OKF_WEB_PORTAL_LABEL")]
+    pub portal_label: Option<String>,
 }
+
+/// Default label shown on the optional parent-portal return link.
+pub(crate) const DEFAULT_PORTAL_LABEL: &str = "Back";
+/// Maximum byte length accepted for `--portal-url`.
+const MAX_PORTAL_URL_LEN: usize = 2048;
+/// Maximum character count accepted for `--portal-label`.
+const MAX_PORTAL_LABEL_LEN: usize = 64;
 
 /// Maintenance commands that run without a catalog.
 #[derive(Debug, Subcommand)]
@@ -350,7 +367,26 @@ impl Cli {
         self.producer_admin_url = pgokf_companion::cli::non_empty(self.producer_admin_url);
         self.producer_admin_token = pgokf_companion::cli::non_empty(self.producer_admin_token);
         self.title = pgokf_companion::cli::non_empty(self.title);
+        self.portal_url = pgokf_companion::cli::non_empty(self.portal_url);
+        self.portal_label = self.portal_label.and_then(|label| {
+            if label.chars().any(char::is_control) {
+                Some(label)
+            } else {
+                let trimmed = label.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+        });
         self
+    }
+
+    /// The label to render on the optional parent-portal return link.
+    pub(crate) fn resolved_portal_label(&self) -> String {
+        self.portal_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(DEFAULT_PORTAL_LABEL)
+            .to_owned()
     }
 
     /// Reject contradictory settings before anything connects.
@@ -394,6 +430,12 @@ impl Cli {
                 "--producer-admin-url and the OKF_PRODUCER_ADMIN_TOKEN environment variable must \
                  be given together"
             );
+        }
+        if let Some(url) = self.portal_url.as_deref() {
+            validate_portal_url(url)?;
+        }
+        if let Some(label) = self.portal_label.as_deref() {
+            validate_portal_label(label)?;
         }
         match self.auth.trim() {
             "none" => {}
@@ -442,6 +484,41 @@ impl Cli {
         }
         Ok(())
     }
+}
+
+fn validate_portal_url(url: &str) -> Result<()> {
+    if url.len() > MAX_PORTAL_URL_LEN {
+        bail!("--portal-url must be at most {MAX_PORTAL_URL_LEN} bytes");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("--portal-url must not contain whitespace or control characters");
+    }
+    let Some((scheme, _)) = url.split_once("://") else {
+        bail!("--portal-url must start with https:// or http://");
+    };
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+        bail!("--portal-url must use an https:// or http:// scheme");
+    }
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| anyhow::anyhow!("--portal-url is not a valid URL: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("--portal-url must use an https:// or http:// scheme");
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        bail!("--portal-url must include a host");
+    }
+    Ok(())
+}
+
+fn validate_portal_label(label: &str) -> Result<()> {
+    if label.chars().any(char::is_control) {
+        bail!("--portal-label must not contain control characters");
+    }
+    let trimmed = label.trim();
+    if trimmed.chars().count() > MAX_PORTAL_LABEL_LEN {
+        bail!("--portal-label must be at most {MAX_PORTAL_LABEL_LEN} characters");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -632,5 +709,107 @@ mod tests {
         assert_eq!(cli.producer_admin_url, None);
         assert_eq!(cli.producer_admin_token, None);
         assert!(cli.validate().is_ok());
+    }
+
+    #[test]
+    fn portal_url_accepts_https_and_http_and_rejects_unsafe_or_malformed_values() {
+        // Arrange / Act / Assert: valid https and http URLs pass.
+        for valid in [
+            "https://portal.example.test",
+            "https://portal.example.test/workspace?tab=1#nav",
+            "http://127.0.0.1:3000/home",
+        ] {
+            let cli = parse(&["--portal-url", valid]).normalized();
+            assert_eq!(cli.portal_url.as_deref(), Some(valid));
+            assert_eq!(cli.resolved_portal_label(), DEFAULT_PORTAL_LABEL);
+            assert!(cli.validate().is_ok(), "expected {valid:?} to be valid");
+        }
+
+        // Empty string normalizes to None (unset).
+        let unset = parse(&["--portal-url", "", "--portal-label", ""]).normalized();
+        assert_eq!(unset.portal_url, None);
+        assert_eq!(unset.portal_label, None);
+        assert!(unset.validate().is_ok());
+
+        // Unsafe schemes, control chars, whitespace, and malformed URLs are rejected.
+        for invalid in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://portal.example.test",
+            "/relative/path",
+            "https:portal.example.test",
+            "https://",
+            "https://portal.example.test/with space",
+            " https://portal.example.test",
+            "https://portal.example.test/\nnewline",
+            "https://portal.example.test/\ttab",
+            "https://portal.example.test/\x00nul",
+        ] {
+            let cli = parse(&["--portal-url", invalid]).normalized();
+            assert!(
+                cli.validate().is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+
+        let too_long = format!("https://portal.example.test/{}", "a".repeat(2048));
+        assert!(
+            parse(&["--portal-url", &too_long])
+                .normalized()
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn portal_label_trims_defaults_and_rejects_control_chars_or_overlong_text() {
+        // Whitespace is trimmed; whitespace-only falls back to default.
+        let trimmed = parse(&[
+            "--portal-url",
+            "https://portal.example.test",
+            "--portal-label",
+            "  Portal Home  ",
+        ])
+        .normalized();
+        assert_eq!(trimmed.portal_label.as_deref(), Some("Portal Home"));
+        assert_eq!(trimmed.resolved_portal_label(), "Portal Home");
+        assert!(trimmed.validate().is_ok());
+
+        let blank = parse(&[
+            "--portal-url",
+            "https://portal.example.test",
+            "--portal-label",
+            "   ",
+        ])
+        .normalized();
+        assert_eq!(blank.portal_label, None);
+        assert_eq!(blank.resolved_portal_label(), DEFAULT_PORTAL_LABEL);
+        assert!(blank.validate().is_ok());
+
+        // Control characters are rejected (even at string edges).
+        for bad_label in ["Back\nNow", "Back\r", "\tBack", "Back\x00"] {
+            let cli = parse(&["--portal-label", bad_label]).normalized();
+            assert!(
+                cli.validate().is_err(),
+                "expected {bad_label:?} to be rejected"
+            );
+        }
+
+        // Overlong labels are rejected; boundary length passes.
+        let max_ok = "a".repeat(MAX_PORTAL_LABEL_LEN);
+        assert!(
+            parse(&["--portal-label", &max_ok])
+                .normalized()
+                .validate()
+                .is_ok()
+        );
+        let too_long = "a".repeat(MAX_PORTAL_LABEL_LEN + 1);
+        assert!(
+            parse(&["--portal-label", &too_long])
+                .normalized()
+                .validate()
+                .is_err()
+        );
     }
 }

@@ -130,6 +130,8 @@ async fn main() -> Result<()> {
         embed_sync_trigger,
         producer,
         catalog_name,
+        portal_url: cli.portal_url.clone(),
+        portal_label: cli.resolved_portal_label(),
         tenant: cli.tenant.clone(),
         version: version.clone(),
         #[cfg(test)]

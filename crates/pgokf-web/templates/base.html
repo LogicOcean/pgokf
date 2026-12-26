@@ -15,7 +15,8 @@
 <body>
 <a class="skip" href="#pgokf-main">Skip to content</a>
 {% block header %}
-<header class="topbar">
+<header class="topbar">{% if let Some(url) = shell.portal_url %}
+  <a class="btn ghost small portal-link" href="{{ url }}">← {{ shell.portal_label }}</a>{% endif %}
   <a class="brand" href="/" aria-label="Home" title="{{ shell.catalog_name }}">
     <span class="brand-mark" aria-hidden="true"></span>
     <span class="brand-name">catalog</span>

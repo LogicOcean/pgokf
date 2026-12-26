@@ -86,6 +86,10 @@ pub(crate) struct App {
     /// server-side only, never rendered.
     pub producer: Option<crate::producer::ProducerAdmin>,
     pub catalog_name: String,
+    /// Optional parent-portal return link rendered in the top bar.
+    pub portal_url: Option<String>,
+    /// Label rendered for [`Self::portal_url`] (defaults to `Back`).
+    pub portal_label: String,
     pub tenant: Option<String>,
     /// The library version seen at startup, for the footer.
     pub version: String,
@@ -643,6 +647,10 @@ static ASSET_VERSION: LazyLock<String> = LazyLock::new(|| {
 pub(crate) struct Shell {
     pub page_title: String,
     pub catalog_name: String,
+    /// Optional parent-portal return URL rendered in the top bar when set.
+    pub portal_url: Option<String>,
+    /// Label rendered for [`Self::portal_url`].
+    pub portal_label: String,
     pub nav: String,
     pub query: String,
     /// Active search filters carried by the top search bar as hidden inputs,
@@ -676,6 +684,8 @@ impl Shell {
         Self {
             page_title: page_title.to_owned(),
             catalog_name: app.catalog_name.clone(),
+            portal_url: app.portal_url.clone(),
+            portal_label: app.portal_label.clone(),
             nav: nav.to_owned(),
             query: String::new(),
             filters: Vec::new(),
@@ -700,6 +710,8 @@ impl Shell {
         Self {
             page_title: page_title.to_owned(),
             catalog_name: "pgokf".to_owned(),
+            portal_url: None,
+            portal_label: crate::config::DEFAULT_PORTAL_LABEL.to_owned(),
             nav: String::new(),
             query: String::new(),
             filters: Vec::new(),
@@ -9221,6 +9233,52 @@ mod tests {
     }
 
     #[test]
+    fn base_header_renders_portal_link_only_when_portal_url_is_set() {
+        // Arrange: identical pages, one without a portal URL and one with one.
+        let render_with = |shell: Shell| {
+            SearchPage {
+                shell,
+                form: form("", "", ""),
+                bundles: Vec::new(),
+                facets: FacetsView::empty(),
+                type_selects: TypeSelects::empty(),
+                results: ResultsView::empty("Search", "Type a query."),
+                semantic_available: false,
+                backend_label: "native".to_owned(),
+            }
+            .render()
+            .expect("the page renders")
+        };
+        let without_portal = render_with(Shell::bare("Search"));
+        let mut app = test_app(None);
+        app.portal_url = Some("https://portal.example.test/home?a=1&b=2".to_owned());
+        let with_default_label = render_with(Shell::new(
+            &app,
+            &Session::anonymous(Mode::None),
+            "Search",
+            "search",
+        ));
+        app.portal_label = "Portal <Home>".to_owned();
+        let with_portal = render_with(Shell::new(
+            &app,
+            &Session::anonymous(Mode::None),
+            "Search",
+            "search",
+        ));
+
+        // Assert: unset renders no portal link at all; set renders an escaped link.
+        assert!(!without_portal.contains("portal-link"));
+        assert!(without_portal.contains("<header class=\"topbar\">\n  <a class=\"brand\""));
+        assert!(with_default_label.contains(
+            "<a class=\"btn ghost small portal-link\" href=\"https://portal.example.test/home?a=1&#38;b=2\">← Back</a>"
+        ));
+        assert!(with_portal.contains(
+            "<a class=\"btn ghost small portal-link\" href=\"https://portal.example.test/home?a=1&#38;b=2\">← Portal &#60;Home&#62;</a>"
+        ));
+        assert!(!with_portal.contains("Portal <Home>"));
+    }
+
+    #[test]
     fn group_links_folds_repeats_and_labels_by_counterpart_title() {
         // Arrange
         let links = vec![
@@ -10688,6 +10746,8 @@ mod tests {
             embed_sync_trigger: None,
             producer: None,
             catalog_name: "test".to_owned(),
+            portal_url: None,
+            portal_label: crate::config::DEFAULT_PORTAL_LABEL.to_owned(),
             tenant: None,
             version: "0".to_owned(),
             registry_visible: None,

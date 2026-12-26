@@ -49,6 +49,8 @@ h3 { font-size: .95rem; margin: 1.2rem 0 .5rem; color: var(--muted); text-transf
 
 /* ---- top bar ---- */
 .topbar { display: flex; align-items: center; gap: 1rem; padding: .6rem 1.25rem; background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+.portal-link { color: var(--muted); flex: none; }
+.portal-link:hover { color: var(--text); }
 .brand { display: flex; align-items: center; gap: .55rem; color: var(--text); font-weight: 700; white-space: nowrap; }
 .brand:hover { text-decoration: none; }
 .brand-mark { width: 22px; height: 22px; border-radius: 6px; background: var(--accent); display: inline-block; position: relative; }
