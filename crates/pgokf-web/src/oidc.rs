@@ -46,7 +46,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
+};
 use axum::http::HeaderMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -621,10 +623,11 @@ impl OidcAuth {
     /// a direct TLS-verified request from this site, so the code and the
     /// client secret never travel through the browser.
     ///
-    /// When the provider advertises `ES256` in
-    /// `dpop_signing_alg_values_supported` (RFC 9449), an ephemeral P-256
-    /// proof is attached and retried once if the provider responds with a
-    /// `use_dpop_nonce` challenge and a `DPoP-Nonce` header.
+    /// When the provider advertises `ES384` or `ES256` in
+    /// `dpop_signing_alg_values_supported` (RFC 9449), an ephemeral EC key
+    /// (preferring P-384 / `ES384` over P-256 / `ES256`) signs a `DPoP` proof
+    /// and retries once if the provider responds with a `use_dpop_nonce`
+    /// challenge and a `DPoP-Nonce` header.
     async fn exchange(&self, code: &str, verifier: &str) -> Result<TokenResponse> {
         let discovery = self.metadata().await?;
         let mut form = vec![
@@ -640,11 +643,9 @@ impl OidcAuth {
         {
             form.push(("client_secret", secret.as_str()));
         }
-        let dpop_key = if Self::supports_es256_dpop(&discovery) {
-            Some(DpopKey::generate()?)
-        } else {
-            None
-        };
+        let dpop_key = Self::select_dpop_alg(&discovery)
+            .map(DpopKey::generate)
+            .transpose()?;
         let initial_proof = dpop_key
             .as_ref()
             .map(|key| key.proof("POST", &discovery.token_endpoint, None))
@@ -728,13 +729,18 @@ impl OidcAuth {
         Ok((status, dpop_nonce, body))
     }
 
-    /// Whether the provider's discovery document advertises ES256 `DPoP`
-    /// proofs (RFC 9449 §5.1).
-    fn supports_es256_dpop(discovery: &Discovery) -> bool {
-        discovery
-            .dpop_signing_alg_values_supported
-            .as_ref()
-            .is_some_and(|algs| algs.iter().any(|alg| alg == "ES256"))
+    /// Pick the strongest `DPoP` algorithm this site supports that the
+    /// provider advertises in `dpop_signing_alg_values_supported` (RFC 9449
+    /// §5.1), preferring `ES384` (P-384) over `ES256` (P-256).
+    fn select_dpop_alg(discovery: &Discovery) -> Option<DpopAlg> {
+        let algs = discovery.dpop_signing_alg_values_supported.as_ref()?;
+        if algs.iter().any(|alg| alg == "ES384") {
+            Some(DpopAlg::Es384)
+        } else if algs.iter().any(|alg| alg == "ES256") {
+            Some(DpopAlg::Es256)
+        } else {
+            None
+        }
     }
 
     /// The person GitHub's API describes, as the claims an ID token would
@@ -1442,31 +1448,79 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
-/// An ephemeral ES256 (EC P-256) key pair for RFC 9449 `DPoP` proofs on a
-/// single authorization-code exchange.
+/// ECDSA signing algorithm used for an RFC 9449 `DPoP` proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DpopAlg {
+    Es384,
+    Es256,
+}
+
+impl DpopAlg {
+    const fn jws_alg(self) -> &'static str {
+        match self {
+            Self::Es384 => "ES384",
+            Self::Es256 => "ES256",
+        }
+    }
+
+    const fn jwk_crv(self) -> &'static str {
+        match self {
+            Self::Es384 => "P-384",
+            Self::Es256 => "P-256",
+        }
+    }
+
+    const fn coord_len(self) -> usize {
+        match self {
+            Self::Es384 => 48,
+            Self::Es256 => 32,
+        }
+    }
+
+    fn signing_alg(self) -> &'static aws_lc_rs::signature::EcdsaSigningAlgorithm {
+        match self {
+            Self::Es384 => &ECDSA_P384_SHA384_FIXED_SIGNING,
+            Self::Es256 => &ECDSA_P256_SHA256_FIXED_SIGNING,
+        }
+    }
+}
+
+/// An ephemeral ECDSA key pair (`ES384` or `ES256`) for RFC 9449 `DPoP`
+/// proofs on a single authorization-code exchange.
 struct DpopKey {
+    alg: DpopAlg,
     key_pair: EcdsaKeyPair,
     x: String,
     y: String,
 }
 
 impl DpopKey {
-    /// Generate a fresh P-256 signing key pair and extract its JWK coordinates.
-    fn generate() -> Result<Self> {
+    /// Generate a fresh EC signing key pair for `alg` and extract its JWK
+    /// coordinates.
+    fn generate(alg: DpopAlg) -> Result<Self> {
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-            .map_err(|_| anyhow::anyhow!("generating an ephemeral DPoP P-256 key failed"))?;
-        let key_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
-                .map_err(|_| anyhow::anyhow!("loading the ephemeral DPoP P-256 key failed"))?;
+        let signing_alg = alg.signing_alg();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(signing_alg, &rng)
+            .map_err(|_| anyhow::anyhow!("generating an ephemeral DPoP EC key failed"))?;
+        let key_pair = EcdsaKeyPair::from_pkcs8(signing_alg, pkcs8.as_ref())
+            .map_err(|_| anyhow::anyhow!("loading the ephemeral DPoP EC key failed"))?;
         let pub_bytes = key_pair.public_key().as_ref();
-        // Uncompressed SEC1 point on P-256: 0x04 || X (32 bytes) || Y (32 bytes).
-        if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
-            bail!("unexpected P-256 public key encoding for DPoP proof");
+        let coord = alg.coord_len();
+        // Uncompressed SEC1 point: 0x04 || X (coord bytes) || Y (coord bytes).
+        if pub_bytes.len() != 1 + 2 * coord || pub_bytes[0] != 0x04 {
+            bail!(
+                "unexpected {} public key encoding for DPoP proof",
+                alg.jwk_crv()
+            );
         }
-        let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
-        let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
-        Ok(Self { key_pair, x, y })
+        let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..=coord]);
+        let y = URL_SAFE_NO_PAD.encode(&pub_bytes[1 + coord..=2 * coord]);
+        Ok(Self {
+            alg,
+            key_pair,
+            x,
+            y,
+        })
     }
 
     /// Sign an RFC 9449 `dpop+jwt` proof for `method` and `url`, optionally
@@ -1474,9 +1528,9 @@ impl DpopKey {
     fn proof(&self, method: &str, url: &str, nonce: Option<&str>) -> Result<String> {
         let header = serde_json::json!({
             "typ": "dpop+jwt",
-            "alg": "ES256",
+            "alg": self.alg.jws_alg(),
             "jwk": {
-                "crv": "P-256",
+                "crv": self.alg.jwk_crv(),
                 "kty": "EC",
                 "x": &self.x,
                 "y": &self.y,
@@ -2021,13 +2075,13 @@ mod tests {
         assert!(tampered.is_none() && other.is_none());
     }
 
-    fn verify_test_dpop_proof(proof: &str, expected_htu: &str) -> Value {
+    fn verify_test_dpop_proof(proof: &str, expected_alg: Algorithm, expected_htu: &str) -> Value {
         let header = decode_header(proof).expect("valid DPoP header");
         assert_eq!(header.typ.as_deref(), Some("dpop+jwt"));
-        assert_eq!(header.alg, Algorithm::ES256);
+        assert_eq!(header.alg, expected_alg);
         let jwk = header.jwk.expect("embedded public JWK");
         let decoding_key = DecodingKey::from_jwk(&jwk).expect("valid EC JWK");
-        let mut validation = Validation::new(Algorithm::ES256);
+        let mut validation = Validation::new(expected_alg);
         validation.required_spec_claims.clear();
         validation.validate_exp = false;
         let claims = decode::<Value>(proof, &decoding_key, &validation)
@@ -2039,35 +2093,42 @@ mod tests {
     }
 
     #[test]
-    fn dpop_proof_carries_valid_es256_jws_header_claims_and_signature() {
-        // Arrange
-        let key = DpopKey::generate().expect("ephemeral key");
+    fn dpop_proof_carries_valid_es384_and_es256_jws_header_claims_and_signature() {
+        for (alg, jwt_alg) in [
+            (DpopAlg::Es384, Algorithm::ES384),
+            (DpopAlg::Es256, Algorithm::ES256),
+        ] {
+            // Arrange
+            let key = DpopKey::generate(alg).expect("ephemeral key");
 
-        // Act
-        let first = key
-            .proof(
-                "POST",
-                "https://tasker.example/auth/token?ignored=1#frag",
-                None,
-            )
-            .expect("proof without nonce");
-        let second = key
-            .proof(
-                "POST",
-                "https://tasker.example/auth/token",
-                Some("srv-nonce-1"),
-            )
-            .expect("proof with nonce");
+            // Act
+            let first = key
+                .proof(
+                    "POST",
+                    "https://tasker.example/auth/token?ignored=1#frag",
+                    None,
+                )
+                .expect("proof without nonce");
+            let second = key
+                .proof(
+                    "POST",
+                    "https://tasker.example/auth/token",
+                    Some("srv-nonce-1"),
+                )
+                .expect("proof with nonce");
 
-        // Assert: independently verify header, JWK, claims, and ES256 signature.
-        let claims1 = verify_test_dpop_proof(&first, "https://tasker.example/auth/token");
-        let claims2 = verify_test_dpop_proof(&second, "https://tasker.example/auth/token");
-        assert!(claims1.get("nonce").is_none());
-        assert_eq!(claims2["nonce"], "srv-nonce-1");
-        assert_ne!(
-            claims1["jti"], claims2["jti"],
-            "each proof carries a fresh jti"
-        );
+            // Assert: independently verify header, JWK, claims, and ECDSA signature.
+            let claims1 =
+                verify_test_dpop_proof(&first, jwt_alg, "https://tasker.example/auth/token");
+            let claims2 =
+                verify_test_dpop_proof(&second, jwt_alg, "https://tasker.example/auth/token");
+            assert!(claims1.get("nonce").is_none());
+            assert_eq!(claims2["nonce"], "srv-nonce-1");
+            assert_ne!(
+                claims1["jti"], claims2["jti"],
+                "each proof carries a fresh jti"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2105,7 +2166,7 @@ mod tests {
                             "token_endpoint": format!("{iss}/auth/token"),
                             "jwks_uri": format!("{iss}/auth/.well-known/jwks.json"),
                             "code_challenge_methods_supported": ["S256"],
-                            "dpop_signing_alg_values_supported": ["ES256"],
+                            "dpop_signing_alg_values_supported": ["ES256", "ES384"],
                         }))
                     }
                 }),
@@ -2129,7 +2190,7 @@ mod tests {
                             )
                                 .into_response();
                         };
-                        let claims = verify_test_dpop_proof(proof, &expected_htu);
+                        let claims = verify_test_dpop_proof(proof, Algorithm::ES384, &expected_htu);
                         if attempt == 0 {
                             assert!(claims.get("nonce").is_none());
                             *first_jti.lock().expect("lock") =
