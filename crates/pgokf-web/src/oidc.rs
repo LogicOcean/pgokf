@@ -45,6 +45,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use axum::http::HeaderMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -162,6 +164,8 @@ struct Discovery {
     token_endpoint_auth_methods_supported: Option<Vec<String>>,
     #[serde(default)]
     code_challenge_methods_supported: Option<Vec<String>>,
+    #[serde(default)]
+    dpop_signing_alg_values_supported: Option<Vec<String>>,
 }
 
 /// The provider's configuration and keys as last read.
@@ -522,6 +526,7 @@ impl OidcAuth {
                 id_token_signing_alg_values_supported: None,
                 token_endpoint_auth_methods_supported: Some(vec!["client_secret_post".to_owned()]),
                 code_challenge_methods_supported: Some(vec!["S256".to_owned()]),
+                dpop_signing_alg_values_supported: None,
             };
             let now = Instant::now();
             let metadata = Metadata {
@@ -615,6 +620,11 @@ impl OidcAuth {
     /// Trade the code for tokens at the provider's token endpoint. This is
     /// a direct TLS-verified request from this site, so the code and the
     /// client secret never travel through the browser.
+    ///
+    /// When the provider advertises `ES256` in
+    /// `dpop_signing_alg_values_supported` (RFC 9449), an ephemeral P-256
+    /// proof is attached and retried once if the provider responds with a
+    /// `use_dpop_nonce` challenge and a `DPoP-Nonce` header.
     async fn exchange(&self, code: &str, verifier: &str) -> Result<TokenResponse> {
         let discovery = self.metadata().await?;
         let mut form = vec![
@@ -630,24 +640,37 @@ impl OidcAuth {
         {
             form.push(("client_secret", secret.as_str()));
         }
-        // JSON asked for explicitly: GitHub answers in form encoding
-        // otherwise, and an OpenID Connect provider answers JSON anyway.
-        let mut request = self
-            .http
-            .post(&discovery.token_endpoint)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .form(&form);
-        if let Some(secret) = &self.config.client_secret
-            && basic
+        let dpop_key = if Self::supports_es256_dpop(&discovery) {
+            Some(DpopKey::generate()?)
+        } else {
+            None
+        };
+        let initial_proof = dpop_key
+            .as_ref()
+            .map(|key| key.proof("POST", &discovery.token_endpoint, None))
+            .transpose()?;
+        let (mut status, mut dpop_nonce, mut body) = self
+            .send_token_request(
+                &discovery.token_endpoint,
+                &form,
+                basic,
+                initial_proof.as_deref(),
+            )
+            .await?;
+        if !status.is_success()
+            && oauth_error(&body).as_deref() == Some("use_dpop_nonce")
+            && let (Some(key), Some(nonce)) = (dpop_key.as_ref(), dpop_nonce.take())
         {
-            request = request.basic_auth(&self.config.client_id, Some(secret));
+            let retry_proof = key.proof("POST", &discovery.token_endpoint, Some(&nonce))?;
+            (status, _, body) = self
+                .send_token_request(
+                    &discovery.token_endpoint,
+                    &form,
+                    basic,
+                    Some(retry_proof.as_str()),
+                )
+                .await?;
         }
-        let response = request
-            .send()
-            .await
-            .context("the provider's token endpoint could not be reached")?;
-        let status = response.status();
-        let body = bounded_text(response).await?;
         if !status.is_success() {
             // The body can carry the client secret back in an echo; only
             // the OAuth error code is safe to repeat.
@@ -662,6 +685,56 @@ impl OidcAuth {
             bail!("the provider refused the sign-in ({error})");
         }
         serde_json::from_str(&body).context("the provider's token response was not usable")
+    }
+
+    /// Send one `POST` to the provider's token endpoint and return its HTTP
+    /// status, any non-empty `DPoP-Nonce` challenge header, and the bounded
+    /// response body.
+    async fn send_token_request(
+        &self,
+        token_endpoint: &str,
+        form: &[(&str, &str)],
+        basic: bool,
+        dpop_proof: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, Option<String>, String)> {
+        // JSON asked for explicitly: GitHub answers in form encoding
+        // otherwise, and an OpenID Connect provider answers JSON anyway.
+        let mut request = self
+            .http
+            .post(token_endpoint)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(form);
+        if let Some(secret) = &self.config.client_secret
+            && basic
+        {
+            request = request.basic_auth(&self.config.client_id, Some(secret));
+        }
+        if let Some(proof) = dpop_proof {
+            request = request.header("DPoP", proof);
+        }
+        let response = request
+            .send()
+            .await
+            .context("the provider's token endpoint could not be reached")?;
+        let status = response.status();
+        let dpop_nonce = response
+            .headers()
+            .get("dpop-nonce")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let body = bounded_text(response).await?;
+        Ok((status, dpop_nonce, body))
+    }
+
+    /// Whether the provider's discovery document advertises ES256 `DPoP`
+    /// proofs (RFC 9449 §5.1).
+    fn supports_es256_dpop(discovery: &Discovery) -> bool {
+        discovery
+            .dpop_signing_alg_values_supported
+            .as_ref()
+            .is_some_and(|algs| algs.iter().any(|alg| alg == "ES256"))
     }
 
     /// The person GitHub's API describes, as the claims an ID token would
@@ -1369,6 +1442,77 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
+/// An ephemeral ES256 (EC P-256) key pair for RFC 9449 `DPoP` proofs on a
+/// single authorization-code exchange.
+struct DpopKey {
+    key_pair: EcdsaKeyPair,
+    x: String,
+    y: String,
+}
+
+impl DpopKey {
+    /// Generate a fresh P-256 signing key pair and extract its JWK coordinates.
+    fn generate() -> Result<Self> {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| anyhow::anyhow!("generating an ephemeral DPoP P-256 key failed"))?;
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+                .map_err(|_| anyhow::anyhow!("loading the ephemeral DPoP P-256 key failed"))?;
+        let pub_bytes = key_pair.public_key().as_ref();
+        // Uncompressed SEC1 point on P-256: 0x04 || X (32 bytes) || Y (32 bytes).
+        if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
+            bail!("unexpected P-256 public key encoding for DPoP proof");
+        }
+        let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+        let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+        Ok(Self { key_pair, x, y })
+    }
+
+    /// Sign an RFC 9449 `dpop+jwt` proof for `method` and `url`, optionally
+    /// embedding a server-issued `nonce`.
+    fn proof(&self, method: &str, url: &str, nonce: Option<&str>) -> Result<String> {
+        let header = serde_json::json!({
+            "typ": "dpop+jwt",
+            "alg": "ES256",
+            "jwk": {
+                "crv": "P-256",
+                "kty": "EC",
+                "x": &self.x,
+                "y": &self.y,
+            },
+        });
+        let jti = URL_SAFE_NO_PAD.encode(random_bytes(16)?);
+        let htu = dpop_htu(url);
+        let mut claims = serde_json::Map::new();
+        claims.insert("jti".to_owned(), Value::String(jti));
+        claims.insert("htm".to_owned(), Value::String(method.to_owned()));
+        claims.insert("htu".to_owned(), Value::String(htu.to_owned()));
+        claims.insert("iat".to_owned(), Value::from(now_unix()));
+        if let Some(nonce) = nonce {
+            claims.insert("nonce".to_owned(), Value::String(nonce.to_owned()));
+        }
+        let header_b64 = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&header).context("encoding the DPoP proof header")?);
+        let claims_b64 = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).context("encoding the DPoP proof claims")?);
+        let signing_input = format!("{header_b64}.{claims_b64}");
+        let rng = SystemRandom::new();
+        let signature = self
+            .key_pair
+            .sign(&rng, signing_input.as_bytes())
+            .map_err(|_| anyhow::anyhow!("signing the DPoP proof failed"))?;
+        let sig_b64 = URL_SAFE_NO_PAD.encode(signature.as_ref());
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+}
+
+/// The `htu` claim of an RFC 9449 `DPoP` proof: the request URI with any query
+/// string and fragment removed.
+fn dpop_htu(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1755,6 +1899,7 @@ mod tests {
             token_endpoint_auth_methods_supported: methods
                 .map(|m| m.into_iter().map(str::to_owned).collect()),
             code_challenge_methods_supported: None,
+            dpop_signing_alg_values_supported: None,
         };
 
         // Act / Assert
@@ -1874,5 +2019,169 @@ mod tests {
             ("st".to_owned(), "/bundles".to_owned())
         );
         assert!(tampered.is_none() && other.is_none());
+    }
+
+    fn verify_test_dpop_proof(proof: &str, expected_htu: &str) -> Value {
+        let header = decode_header(proof).expect("valid DPoP header");
+        assert_eq!(header.typ.as_deref(), Some("dpop+jwt"));
+        assert_eq!(header.alg, Algorithm::ES256);
+        let jwk = header.jwk.expect("embedded public JWK");
+        let decoding_key = DecodingKey::from_jwk(&jwk).expect("valid EC JWK");
+        let mut validation = Validation::new(Algorithm::ES256);
+        validation.required_spec_claims.clear();
+        validation.validate_exp = false;
+        let claims = decode::<Value>(proof, &decoding_key, &validation)
+            .expect("valid DPoP signature")
+            .claims;
+        assert_eq!(claims["htm"], "POST");
+        assert_eq!(claims["htu"], expected_htu);
+        claims
+    }
+
+    #[test]
+    fn dpop_proof_carries_valid_es256_jws_header_claims_and_signature() {
+        // Arrange
+        let key = DpopKey::generate().expect("ephemeral key");
+
+        // Act
+        let first = key
+            .proof(
+                "POST",
+                "https://tasker.example/auth/token?ignored=1#frag",
+                None,
+            )
+            .expect("proof without nonce");
+        let second = key
+            .proof(
+                "POST",
+                "https://tasker.example/auth/token",
+                Some("srv-nonce-1"),
+            )
+            .expect("proof with nonce");
+
+        // Assert: independently verify header, JWK, claims, and ES256 signature.
+        let claims1 = verify_test_dpop_proof(&first, "https://tasker.example/auth/token");
+        let claims2 = verify_test_dpop_proof(&second, "https://tasker.example/auth/token");
+        assert!(claims1.get("nonce").is_none());
+        assert_eq!(claims2["nonce"], "srv-nonce-1");
+        assert_ne!(
+            claims1["jti"], claims2["jti"],
+            "each proof carries a fresh jti"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_exchange_retries_once_with_dpop_nonce_challenge() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        // Arrange: loopback mock OIDC provider requiring ES256 DPoP + nonce.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let issuer = format!("http://{addr}");
+        let expected_htu = format!("{issuer}/auth/token");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let first_jti = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+
+        let discovery_issuer = issuer.clone();
+        let attempts_token = Arc::clone(&attempts);
+        let first_jti_token = Arc::clone(&first_jti);
+
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let iss = discovery_issuer.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/auth/authorize"),
+                            "token_endpoint": format!("{iss}/auth/token"),
+                            "jwks_uri": format!("{iss}/auth/.well-known/jwks.json"),
+                            "code_challenge_methods_supported": ["S256"],
+                            "dpop_signing_alg_values_supported": ["ES256"],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/auth/.well-known/jwks.json",
+                get(|| async { axum::Json(serde_json::json!({ "keys": [] })) }),
+            )
+            .route(
+                "/auth/token",
+                post(move |headers: HeaderMap| {
+                    let expected_htu = expected_htu.clone();
+                    let attempts = Arc::clone(&attempts_token);
+                    let first_jti = Arc::clone(&first_jti_token);
+                    async move {
+                        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                        let Some(proof) = headers.get("dpop").and_then(|v| v.to_str().ok()) else {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({ "error": "invalid_dpop_proof" })),
+                            )
+                                .into_response();
+                        };
+                        let claims = verify_test_dpop_proof(proof, &expected_htu);
+                        if attempt == 0 {
+                            assert!(claims.get("nonce").is_none());
+                            *first_jti.lock().expect("lock") =
+                                claims["jti"].as_str().map(str::to_owned);
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                [("DPoP-Nonce", "server-nonce-42")],
+                                axum::Json(serde_json::json!({ "error": "use_dpop_nonce" })),
+                            )
+                                .into_response();
+                        }
+                        assert_eq!(claims["nonce"], "server-nonce-42");
+                        assert_ne!(
+                            claims["jti"].as_str(),
+                            first_jti.lock().expect("lock").as_deref(),
+                            "retry must use a fresh jti"
+                        );
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "access_token": "at-1",
+                                "id_token": "id-1",
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = config();
+        cfg.issuer = issuer;
+        cfg.client_secret = None;
+        let auth = OidcAuth::new(
+            cfg,
+            Arc::new(Sessions::new(vec![7_u8; 32], 3600, false).expect("valid")),
+        )
+        .expect("valid");
+
+        // Act
+        let tokens = auth
+            .exchange("auth-code-123", "pkce-verifier-456")
+            .await
+            .expect("exchange succeeds after nonce retry");
+
+        // Assert
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(tokens.id_token.as_deref(), Some("id-1"));
+        assert_eq!(tokens.access_token.as_deref(), Some("at-1"));
+        server.abort();
     }
 }
