@@ -1,34 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Client for the repository-registry producer service's admin API, behind
-//! the Admin page's Registry tab.
-//!
-//! The producer (a separate service, sharing this catalog's database) exposes
-//! repository registration and per-repository git fetch credentials:
-//!
-//! - `POST /admin/repositories` with `{remote_url, repository_key,
-//!   default_branch, checkout_path, project_name, tenant_id?}` registers a
-//!   repository (`201`), idempotently: an existing (key, branch) identity
-//!   answers `200` with the durable row. The body is the registry row plus
-//!   `graph_outcome` (`provided` | `created` | `reused` | `adopted`). A `409`
-//!   refuses a cross-tenant re-registration or a graph-adoption branch
-//!   mismatch; a `429` is the admin rate limit;
-//! - `GET /admin/repositories/{id}` reports the operator detail, including
-//!   the `checkout_path` the database reader grant deliberately withholds;
-//! - `PUT /admin/repositories/{id}/credential` with `{label, type, secret}`
-//!   creates or replaces the credential (`201`);
-//! - `DELETE /admin/repositories/{id}/credential` removes it (`204`), returning
-//!   the repository to anonymous fetches;
-//! - `GET /admin/repositories/{id}/credential` reports `label`, `type`,
-//!   `secret_last4` (null while the stored secret cannot be unsealed),
-//!   `state` (`configured` or `unusable`), and `updated_at` - never the
-//!   secret itself. A successful PUT's `201` body is the same document.
+//! the Admin page's Registry tab and `/api/v1/admin/registry`.
 //!
 //! Every call carries the static admin bearer token this server is configured
-//! with. The token and any secret a form submits live only in this process's
-//! memory for the duration of the call: nothing here writes either to the
-//! database, to a log, or to a response, and error messages quote only the
-//! HTTP status - never a request or response body, which a misbehaving
-//! counterpart could stuff with an echoed secret.
+//! with. The token and any secret a request submits live only in this
+//! process's memory for the duration of the call: nothing here writes either
+//! to the database, to a log, or to a response, and error messages quote only
+//! the HTTP status - never a request or response body.
 
 use std::time::Duration;
 
@@ -36,14 +14,14 @@ use anyhow::{Context, Result};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::routes::filters::percent_encode;
+use crate::url::percent_encode;
 
 /// One bounded answer from the producer; a wedged endpoint must not hold a
 /// page render or an admin action open.
 const PRODUCER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A configured client for one producer admin API.
-pub(crate) struct ProducerAdmin {
+pub struct ProducerAdmin {
     http: Client,
     /// The base URL, without a trailing slash.
     base: String,
@@ -51,29 +29,32 @@ pub(crate) struct ProducerAdmin {
     token: String,
 }
 
+impl std::fmt::Debug for ProducerAdmin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProducerAdmin")
+            .field("base", &self.base)
+            .field("token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 /// A repository's credential as the producer reports it (never the secret).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CredentialInfo {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CredentialInfo {
     pub label: String,
     /// The credential type (`github_pat`, `http_basic`).
     pub kind: String,
     /// The secret's last four characters, or `None` while the credential is
-    /// `unusable` (the producer could not unseal it - it renders the label
-    /// and type with no last-four marker rather than nothing at all).
+    /// `unusable`.
     pub secret_last4: Option<String>,
-    /// `configured` or `unusable` (the stored secret no longer unseals, for
-    /// example after a key rotation; the label and type still report).
+    /// `configured` or `unusable`.
     pub state: String,
     pub updated_at: String,
 }
 
-/// A repository's operator detail as the producer reports it. Only the
-/// checkout path is read here: the registry row itself comes from the
-/// (tenant-scoped) database read, and the credential from the credential
-/// endpoint - this call exists because the database reader grant
-/// deliberately withholds `checkout_path`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RepositoryDetail {
+/// A repository's operator detail as the producer reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepositoryDetail {
     /// Where the producer stages the repository's worktree.
     pub checkout_path: String,
 }
@@ -81,26 +62,22 @@ pub(crate) struct RepositoryDetail {
 /// The registration receipt `POST /admin/repositories` answers with: the
 /// durable registry row's identity and how its backing graph row was
 /// resolved. Never any credential material.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RegistrationReceipt {
-    /// The registered repository's id (a UUID, as text): the registration's
-    /// answer, and the id a follow-up credential PUT addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistrationReceipt {
+    /// The registered repository's id (a UUID, as text).
     pub repository_id: String,
     pub repository_key: String,
     /// How the graph row was resolved: `provided`, `created`, `reused`, or
-    /// `adopted` (a pre-existing graph whose roots differ from this
-    /// checkout - rendered honestly, never as an error).
+    /// `adopted`.
     pub graph_outcome: String,
-    /// `true` on a `200`: the (key, branch) identity was already registered
-    /// and the answer is the durable row, unchanged. `false` on a `201`.
+    /// `true` on a `200`; `false` on a `201`.
     pub already_registered: bool,
 }
 
-/// What a failed producer call means to the Admin page.
+/// What a failed producer call means to the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProducerError {
-    /// The producer did not answer (transport, timeout) or answered a 5xx:
-    /// nothing was changed knowingly, and the page says "unavailable".
+pub enum ProducerError {
+    /// The producer did not answer (transport, timeout) or answered a 5xx.
     Unavailable,
     /// The repository id names nothing the producer administers (404).
     UnknownRepository,
@@ -113,7 +90,8 @@ pub(crate) enum ProducerError {
 impl ProducerError {
     /// The user-facing phrasing, quoted statuses included; request and
     /// response bodies are deliberately never part of it.
-    pub(crate) fn message(&self) -> String {
+    #[must_use]
+    pub fn message(&self) -> String {
         match self {
             Self::Unavailable => {
                 "The producer admin API is unavailable; nothing was changed. Try again in a \
@@ -129,17 +107,13 @@ impl ProducerError {
         }
     }
 
-    /// Whether the failure is an outage (503 to the page) rather than a
-    /// refusal of what was asked (400).
-    pub(crate) fn is_unavailable(&self) -> bool {
+    /// Whether the failure is an outage (503) rather than a refusal (400).
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
         matches!(self, Self::Unavailable)
     }
 }
 
-/// The credential document the producer's GET returns - and a successful
-/// PUT's `201` body carries the same shape. The secret is never part of it
-/// by contract; the field set here makes that structural. `secret_last4` is
-/// null while the stored secret cannot be unsealed (`state: "unusable"`).
 #[derive(Debug, Deserialize)]
 struct CredentialDocument {
     label: String,
@@ -150,8 +124,6 @@ struct CredentialDocument {
     updated_at: String,
 }
 
-/// The body of `PUT .../credential`. `secret` transits exactly once, into
-/// this request.
 #[derive(Debug, Serialize)]
 struct CredentialChange<'a> {
     label: &'a str,
@@ -160,15 +132,11 @@ struct CredentialChange<'a> {
     secret: &'a str,
 }
 
-/// The operator detail `GET /admin/repositories/{id}` returns; only the
-/// fields this client reads are named, the rest pass through unread.
 #[derive(Debug, Deserialize)]
 struct RepositoryDetailDocument {
     checkout_path: String,
 }
 
-/// The registration receipt's body (`201`, or `200` for an idempotent
-/// re-registration): the durable registry row plus the graph resolution.
 #[derive(Debug, Deserialize)]
 struct RegistrationDocument {
     repository_id: String,
@@ -176,10 +144,6 @@ struct RegistrationDocument {
     graph_outcome: String,
 }
 
-/// The body of `POST /admin/repositories`. `graph_id` stays unset: the
-/// producer auto-creates (or reuses, by project name) the graph row and
-/// reports the resolution in `graph_outcome`. The poll interval keeps the
-/// producer's default; the Registry tab edits it afterwards.
 #[derive(Debug, Serialize)]
 struct RepositoryRegistration<'a> {
     remote_url: &'a str,
@@ -195,7 +159,11 @@ impl ProducerAdmin {
     /// Build a client. `base` is the producer's base URL (for example
     /// `http://producer:8081`); the `/admin/repositories/...` paths are
     /// appended here so callers configure only the base.
-    pub(crate) fn new(base: &str, token: &str) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the HTTP client cannot be constructed.
+    pub fn new(base: &str, token: &str) -> Result<Self> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(PRODUCER_TIMEOUT)
@@ -209,7 +177,6 @@ impl ProducerAdmin {
         })
     }
 
-    /// The credential endpoint of one repository.
     fn credential_url(&self, repository_id: &str) -> String {
         format!(
             "{}/admin/repositories/{}/credential",
@@ -218,12 +185,10 @@ impl ProducerAdmin {
         )
     }
 
-    /// The registration endpoint (also the collection listing).
     fn repositories_url(&self) -> String {
         format!("{}/admin/repositories", self.base)
     }
 
-    /// The operator-detail endpoint of one repository.
     fn repository_url(&self, repository_id: &str) -> String {
         format!(
             "{}/admin/repositories/{}",
@@ -232,13 +197,13 @@ impl ProducerAdmin {
         )
     }
 
-    /// Register a repository (idempotently). The answer is the durable
-    /// row's receipt: `201` for a new registration, `200` for one whose
-    /// (key, branch) identity already existed. A `409` (cross-tenant
-    /// re-registration, or a graph-adoption branch mismatch), a `429`
-    /// (the admin rate limit), and a `400` (validation) are typed
-    /// rejections the page phrases for the operator.
-    pub(crate) async fn register(
+    /// Register a repository (idempotently).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProducerError`] on transport outage, 4xx/5xx refusal, or
+    /// unreadable response JSON.
+    pub async fn register(
         &self,
         remote_url: &str,
         repository_key: &str,
@@ -283,7 +248,12 @@ impl ProducerAdmin {
 
     /// One repository's operator detail, or `None` when the producer knows
     /// no repository with that id.
-    pub(crate) async fn repository(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProducerError`] on transport outage, 4xx/5xx refusal, or
+    /// unreadable response JSON.
+    pub async fn repository(
         &self,
         repository_id: &str,
     ) -> Result<Option<RepositoryDetail>, ProducerError> {
@@ -312,7 +282,12 @@ impl ProducerAdmin {
 
     /// The credential of one repository, or `None` when none is set (the
     /// repository fetches anonymously). Never contains the secret.
-    pub(crate) async fn credential(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProducerError`] on transport outage, 4xx/5xx refusal, or
+    /// unreadable response JSON.
+    pub async fn credential(
         &self,
         repository_id: &str,
     ) -> Result<Option<CredentialInfo>, ProducerError> {
@@ -345,7 +320,12 @@ impl ProducerAdmin {
 
     /// Create or replace a repository's credential. The secret leaves this
     /// process only in this request body.
-    pub(crate) async fn set_credential(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProducerError`] on transport outage, unknown repository, or
+    /// 4xx/5xx refusal.
+    pub async fn set_credential(
         &self,
         repository_id: &str,
         label: &str,
@@ -375,7 +355,11 @@ impl ProducerAdmin {
     /// Remove a repository's credential, returning it to anonymous fetches.
     /// A repository with no credential answers 404, which this reports as
     /// the clean no-op it is.
-    pub(crate) async fn remove_credential(&self, repository_id: &str) -> Result<(), ProducerError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProducerError`] on transport outage or 4xx/5xx refusal.
+    pub async fn remove_credential(&self, repository_id: &str) -> Result<(), ProducerError> {
         let response = self
             .http
             .delete(self.credential_url(repository_id))
@@ -384,8 +368,6 @@ impl ProducerAdmin {
             .await
             .map_err(|_| ProducerError::Unavailable)?;
         match response.status() {
-            // 204 removes; 404 is the clean no-op of a repository that had
-            // no credential (already anonymous).
             StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
             status if status.is_server_error() => Err(ProducerError::Unavailable),
             status => Err(ProducerError::Rejected(status)),
@@ -393,25 +375,27 @@ impl ProducerAdmin {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Test doubles for driving [`ProducerAdmin`] against a local loopback server.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    use super::*;
 
     /// One captured request: the request line and the body, for assertions
     /// on what actually crossed the wire.
     #[derive(Debug)]
-    pub(crate) struct Captured {
-        pub(crate) head: String,
-        pub(crate) body: String,
+    pub struct Captured {
+        pub head: String,
+        pub body: String,
     }
 
     /// A mock producer: serves each `(status, body)` answer to one request,
-    /// recording what it received. Answers on 127.0.0.1 only. Shared with
-    /// the routes tests, which drive the real handlers against it.
-    pub(crate) async fn mock_producer(
+    /// recording what it received. Answers on `127.0.0.1` only.
+    ///
+    /// # Panics
+    ///
+    /// Panics if binding or socket I/O fails in the test harness.
+    pub async fn mock_producer(
         answers: &[(&str, &str)],
     ) -> (String, tokio::task::JoinHandle<Vec<Captured>>) {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -428,8 +412,6 @@ pub(crate) mod tests {
                 let (mut socket, _) = listener.accept().await.expect("accept the client");
                 let mut raw = Vec::new();
                 let mut chunk = [0_u8; 4096];
-                // Read until the headers are complete, then exactly the
-                // content-length of the body.
                 let mut parsed: Option<(usize, usize)> = None;
                 loop {
                     let read = socket.read(&mut chunk).await.expect("read the request");
@@ -480,6 +462,19 @@ pub(crate) mod tests {
             .windows(needle.len())
             .position(|window| window == needle)
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::{Captured, mock_producer};
+
+#[cfg(all(not(test), feature = "test-support"))]
+pub mod tests {
+    pub use super::test_support::{Captured, mock_producer};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[tokio::test]
     async fn set_credential_posts_the_secret_once_under_the_bearer_token() {
@@ -500,8 +495,7 @@ pub(crate) mod tests {
             .expect("the set succeeds");
         let captured = served.await.expect("the mock captured the request");
 
-        // Assert: the secret crossed once, in the PUT body, under the
-        // static admin bearer token - and the client held nothing back.
+        // Assert
         let [request] = captured.try_into().expect("one request");
         assert!(request.head.starts_with(
             "PUT /admin/repositories/8d2e1c4a-0000-4000-8000-0000000000aa/credential"
@@ -556,8 +550,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn credential_absent_is_a_clean_none_and_removing_it_a_no_op() {
-        // Arrange: no credential set (GET 404), then a removal that finds
-        // none either (DELETE 404 - already anonymous).
+        // Arrange
         let (base, served) = mock_producer(&[
             ("404 Not Found", "{\"error\":\"none set\"}"),
             ("404 Not Found", "{\"error\":\"none set\"}"),
@@ -612,7 +605,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_unreachable_producer_is_unavailable_not_a_panic() {
-        // Arrange: a port nothing listens on.
+        // Arrange
         let producer = ProducerAdmin::new("http://127.0.0.1:9", "admin-token").expect("a client");
 
         // Act & Assert
@@ -635,8 +628,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_error_answer_never_echoes_the_secret_it_was_sent() {
-        // Arrange: a producer that fails the request and - as misbehaving
-        // frameworks do - echoes the whole request body, secret included.
+        // Arrange
         let canary = "canary-secret-7f3a9c-never-rendered";
         let echoed = format!("{{\"error\":\"rejected\",\"you_sent\":{{\"secret\":\"{canary}\"}}}}");
         let (base, served) = mock_producer(&[("400 Bad Request", &echoed)]).await;
@@ -649,8 +641,7 @@ pub(crate) mod tests {
             .expect_err("a 400 is an error");
         let _ = served.await;
 
-        // Assert: the message an admin page would render quotes the status
-        // alone, so the echoed canary cannot ride it into the UI or a log.
+        // Assert
         assert_eq!(error, ProducerError::Rejected(StatusCode::BAD_REQUEST));
         assert!(!error.message().contains(canary));
         assert_eq!(
@@ -659,14 +650,9 @@ pub(crate) mod tests {
         );
     }
 
-    // ------------------------------------------------------------------
-    // Cross-repo contract
-    // ------------------------------------------------------------------
-
     #[tokio::test]
     async fn register_posts_the_registration_and_reads_the_receipt() {
-        // Arrange: a 201 (new registration) and a 200 (idempotent
-        // re-registration), each carrying the contract's document shape.
+        // Arrange
         let (base, served) = mock_producer(&[
             ("201 Created", REGISTRATION_FIXTURE),
             ("200 OK", REREGISTRATION_FIXTURE),
@@ -735,8 +721,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn register_maps_the_refusals_to_typed_errors() {
-        // Arrange: the adoption guard (409), the rate limit (429), and a
-        // validation refusal (400).
+        // Arrange
         let (base, served) = mock_producer(&[
             ("409 Conflict", "{\"detail\":\"branch mismatch\"}"),
             ("429 Too Many Requests", "{\"detail\":\"rate limit\"}"),
@@ -800,43 +785,14 @@ pub(crate) mod tests {
         );
     }
 
-    // ------------------------------------------------------------------
-    // Cross-repo contract
-    // ------------------------------------------------------------------
-
-    /// The two fixtures below are verbatim in shape from the producer's
-    /// `CredentialInfoResponse`
-    /// (the producer admin API): keys `label`,
-    /// `type`, `secret_last4` (nullable), `state` (`configured` |
-    /// `unusable`), `updated_at`. The producer repo mirrors this test on its
-    /// side; a drift in the document shape must fail a test here or there.
     const CONFIGURED_FIXTURE: &str = "{\"label\":\"deploy key\",\"type\":\"github_pat\",\"secret_last4\":\"a1b2\",\"state\":\"configured\",\"updated_at\":\"2026-09-13T10:00:00Z\"}";
     const UNUSABLE_FIXTURE: &str = "{\"label\":\"legacy key\",\"type\":\"http_basic\",\"secret_last4\":null,\"state\":\"unusable\",\"updated_at\":\"2026-09-01T09:00:00Z\"}";
-
-    /// The registration and detail fixtures below are verbatim in shape
-    /// from the producer's `RepositoryRegistrationResponse` and
-    /// `RepositoryDetailResponse`
-    /// (the producer admin API): the registry
-    /// row's fields plus `graph_outcome` (`provided` | `created` |
-    /// `reused` | `adopted`) on the receipt, and `checkout_path` on the
-    /// operator detail. The producer repo mirrors this test on its side; a
-    /// drift in the document shape must fail a test here or there. (The
-    /// credential fixtures above carry the same discipline for
-    /// `CredentialInfoResponse`.)
     const REGISTRATION_FIXTURE: &str = "{\"repository_id\":\"8d2e1c4a-0000-4000-8000-0000000000aa\",\"remote_url\":\"https://github.com/example/atlas\",\"repository_key\":\"example-atlas\",\"default_branch\":\"main\",\"checkout_path\":\"/srv/checkouts/atlas\",\"project_name\":\"atlas\",\"graph_id\":\"11111111-2222-3333-4444-555555555555\",\"poll_interval_seconds\":300,\"status\":\"active\",\"tenant_id\":\"tenant-a\",\"last_indexed_commit\":null,\"last_published_commit\":null,\"last_published_generation\":null,\"created_at\":\"2026-09-15T10:00:00Z\",\"updated_at\":\"2026-09-15T10:00:00Z\",\"graph_outcome\":\"created\"}";
     const REREGISTRATION_FIXTURE: &str = "{\"repository_id\":\"8d2e1c4a-0000-4000-8000-0000000000aa\",\"remote_url\":\"https://github.com/example/atlas\",\"repository_key\":\"example-atlas\",\"default_branch\":\"main\",\"checkout_path\":\"/srv/checkouts/atlas\",\"project_name\":\"atlas\",\"graph_id\":\"11111111-2222-3333-4444-555555555555\",\"poll_interval_seconds\":300,\"status\":\"active\",\"tenant_id\":\"tenant-a\",\"last_indexed_commit\":null,\"last_published_commit\":null,\"last_published_generation\":null,\"created_at\":\"2026-09-15T10:00:00Z\",\"updated_at\":\"2026-09-15T10:00:00Z\",\"graph_outcome\":\"reused\"}";
     const DETAIL_FIXTURE: &str = "{\"repository_id\":\"8d2e1c4a-0000-4000-8000-0000000000aa\",\"remote_url\":\"https://github.com/example/atlas\",\"repository_key\":\"example-atlas\",\"default_branch\":\"main\",\"checkout_path\":\"/srv/checkouts/atlas\",\"project_name\":\"atlas\",\"graph_id\":\"11111111-2222-3333-4444-555555555555\",\"poll_interval_seconds\":300,\"status\":\"active\",\"tenant_id\":\"tenant-a\",\"last_indexed_commit\":null,\"last_published_commit\":null,\"last_published_generation\":null,\"created_at\":\"2026-09-15T10:00:00Z\",\"updated_at\":\"2026-09-15T10:00:00Z\",\"credential\":{\"label\":\"deploy key\",\"secret_last4\":\"a1b2\"}}";
 
-    /// The web half of the credential-document contract: both documented
-    /// shapes parse, and every status the producer's admin API defines lands
-    /// where the Admin page expects it (`201` PUT body parses as the same
-    /// document; `404` GET is `None`; `204` DELETE is `Ok`; `400` is a
-    /// typed rejection). The render half lives in routes.rs
-    /// (`the_producer_contract_renders_both_credential_states`).
     #[tokio::test]
     async fn the_producer_credential_contract_deserializes_and_maps_statuses() {
-        // Both fixtures deserialize, including the null last-four of an
-        // unusable credential.
         let configured: CredentialDocument =
             serde_json::from_str(CONFIGURED_FIXTURE).expect("the configured fixture parses");
         assert_eq!(configured.state, "configured");
@@ -846,9 +802,6 @@ pub(crate) mod tests {
         assert_eq!(unusable.state, "unusable");
         assert_eq!(unusable.secret_last4, None);
 
-        // Arrange: a mock answering, in order, a GET (200, unusable), a PUT
-        // (201, body in the same document shape), a DELETE (204), a GET of
-        // nothing (404), and a refused PUT (400).
         let (base, served) = mock_producer(&[
             ("200 OK", UNUSABLE_FIXTURE),
             ("201 Created", CONFIGURED_FIXTURE),
@@ -866,7 +819,6 @@ pub(crate) mod tests {
         let producer = ProducerAdmin::new(&base, "admin-token").expect("a client");
         let id = "8d2e1c4a-0000-4000-8000-0000000000aa";
 
-        // Act & Assert: each status maps the way the contract fixes it.
         let info = producer
             .credential(id)
             .await

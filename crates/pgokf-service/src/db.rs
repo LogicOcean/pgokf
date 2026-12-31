@@ -22,7 +22,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 
 /// Pool settings.
-pub(crate) struct DbConfig<'a> {
+pub struct DbConfig<'a> {
     pub database_url: &'a str,
     pub force_tls: bool,
     pub pool_size: usize,
@@ -40,7 +40,7 @@ const LOCK_WAIT: &str = "15000";
 
 /// A pooled reader connection to one catalog.
 #[derive(Clone)]
-pub(crate) struct Db {
+pub struct Db {
     pool: Pool,
 }
 
@@ -59,7 +59,8 @@ fn personal_item(r: &Row) -> Result<PersonalItem> {
 
 /// The name a content bundle is keyed on: its registered name, or the
 /// synthetic path `content:<name>` without the prefix.
-pub(crate) fn content_bundle_name(path: &str, name: Option<&str>) -> String {
+#[must_use]
+pub fn content_bundle_name(path: &str, name: Option<&str>) -> String {
     path.strip_prefix("content:")
         .or(name)
         .unwrap_or(path)
@@ -78,7 +79,7 @@ const REFRESH_SCHEDULES_SQL: &str =
 
 /// One row of `pgokf.list_bundles()`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct BundleInfo {
+pub struct BundleInfo {
     pub id: i64,
     pub path: String,
     /// The registered label, or the last path segment when none was given.
@@ -91,7 +92,7 @@ pub(crate) struct BundleInfo {
 
 /// One row of `pgokf.catalog_stats()`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct BundleStat {
+pub struct BundleStat {
     pub bundle_id: i64,
     /// The registered label, or the last path segment when none was given.
     pub name: String,
@@ -111,14 +112,14 @@ pub(crate) struct BundleStat {
 /// One file of a content bundle as the catalog stores it, for the human
 /// workflow's full-snapshot resyncs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BundleFile {
+pub struct BundleFile {
     pub path: String,
     pub bytes: Vec<u8>,
 }
 
 /// A content bundle the human workflow can write to.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ContentBundle {
+pub struct ContentBundle {
     pub id: i64,
     /// The name `register_bundle_content` keys the bundle on.
     pub name: String,
@@ -126,8 +127,8 @@ pub(crate) struct ContentBundle {
 }
 
 /// What `pgokf.register_bundle_content` reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SyncOutcome {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SyncOutcome {
     pub bundle_id: i64,
     pub added: i32,
     pub updated: i32,
@@ -136,7 +137,7 @@ pub(crate) struct SyncOutcome {
 
 /// A bundle as the admin page lists it: every row, retired ones included.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct AdminBundle {
+pub struct AdminBundle {
     pub id: i64,
     pub path: String,
     pub name: String,
@@ -151,8 +152,8 @@ pub(crate) struct AdminBundle {
 }
 
 /// A bundle's scheduled content refresh as `pg_cron` holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RefreshSchedule {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefreshSchedule {
     pub bundle_id: i64,
     /// The cron expression or interval phrase the job runs on.
     pub schedule: String,
@@ -196,7 +197,7 @@ const REGISTRY_VISIBLE_SQL: &str =
 /// columns are not here: those come from the producer's admin API, which
 /// never returns the secret.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct RegistryRepository {
+pub struct RegistryRepository {
     /// The repository id (a UUID, as text) the producer's admin API and
     /// the registry writers address.
     pub id: String,
@@ -215,7 +216,7 @@ pub(crate) struct RegistryRepository {
 
 /// A concept a person produced or verified, for their profile.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct PersonalItem {
+pub struct PersonalItem {
     pub bundle_id: i64,
     pub bundle_name: String,
     pub concept_id: String,
@@ -228,7 +229,7 @@ pub(crate) struct PersonalItem {
 
 /// One concept awaiting a human review.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ReviewItem {
+pub struct ReviewItem {
     pub bundle_id: i64,
     pub bundle_name: String,
     pub concept_id: String,
@@ -243,7 +244,7 @@ pub(crate) struct ReviewItem {
 
 /// A concept as listed inside a bundle or a filter-only browse.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ConceptSummary {
+pub struct ConceptSummary {
     pub bundle_id: i64,
     pub concept_id: String,
     pub path: String,
@@ -256,7 +257,7 @@ pub(crate) struct ConceptSummary {
 
 /// One search hit (`pgokf.concept_search_result`).
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Hit {
+pub struct Hit {
     pub bundle_id: i64,
     pub concept_id: String,
     pub path: String,
@@ -269,7 +270,7 @@ pub(crate) struct Hit {
 
 /// One facet bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Facet {
+pub struct Facet {
     pub value: String,
     pub count: i64,
 }
@@ -277,7 +278,7 @@ pub(crate) struct Facet {
 /// The filters a search carries; an empty `concept_types` with no
 /// `type_group` means "no type filter" for every field.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SearchQuery {
+pub struct SearchQuery {
     pub query: String,
     pub bundle_id: Option<i64>,
     /// The exact types to match. Several come from expanding a selected
@@ -297,7 +298,8 @@ pub(crate) struct SearchQuery {
 
 impl SearchQuery {
     /// `true` when any filter narrows the result set.
-    pub(crate) fn has_filters(&self) -> bool {
+    #[must_use]
+    pub fn has_filters(&self) -> bool {
         self.bundle_id.is_some()
             || !self.concept_types.is_empty()
             || self.type_group.is_some()
@@ -308,7 +310,8 @@ impl SearchQuery {
 
     /// `true` when a type group was selected but expanded to no observed
     /// member: every typed query must come back empty.
-    pub(crate) fn type_filter_impossible(&self) -> bool {
+    #[must_use]
+    pub fn type_filter_impossible(&self) -> bool {
         self.type_group.is_some() && self.concept_types.is_empty()
     }
 
@@ -319,7 +322,7 @@ impl SearchQuery {
 
 /// A keyset cursor copied from the previous page's last row.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Cursor {
+pub struct Cursor {
     pub rank: f32,
     pub bundle_id: i64,
     pub concept_id: String,
@@ -327,7 +330,7 @@ pub(crate) struct Cursor {
 
 /// Everything the concept page shows about one concept.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ConceptDetail {
+pub struct ConceptDetail {
     pub bundle_id: i64,
     pub bundle_name: String,
     pub concept_id: String,
@@ -356,7 +359,7 @@ pub(crate) struct ConceptDetail {
 
 /// `pgokf.concept_provenance` for one concept.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Provenance {
+pub struct Provenance {
     pub generated_by: Option<String>,
     pub generated_at: Option<String>,
     pub status: Option<String>,
@@ -369,7 +372,7 @@ pub(crate) struct Provenance {
 
 /// One `verified` event.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Verification {
+pub struct Verification {
     pub ordinal: i32,
     pub verified_by: String,
     pub verified_at: Option<String>,
@@ -377,7 +380,7 @@ pub(crate) struct Verification {
 
 /// One `sources` entry.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ProvenanceSource {
+pub struct ProvenanceSource {
     pub ordinal: i32,
     pub source_id: Option<String>,
     pub resource: Option<String>,
@@ -389,7 +392,7 @@ pub(crate) struct ProvenanceSource {
 
 /// One concept as the builder's file picker lists it.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct TreeEntry {
+pub struct TreeEntry {
     pub id: String,
     pub path: String,
     #[serde(rename = "type")]
@@ -404,7 +407,7 @@ pub(crate) struct TreeEntry {
 
 /// A skill package (`pgokf.skills`) with the resources it owns.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct PackageInfo {
+pub struct PackageInfo {
     /// The Agent Skills `name`.
     pub name: String,
     /// Bundle-relative package directory (`""` for a root package).
@@ -417,7 +420,7 @@ pub(crate) struct PackageInfo {
 /// One package resource: a row of `pgokf.scripts` or
 /// `pgokf.reference_documents`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ResourceInfo {
+pub struct ResourceInfo {
     pub concept_id: String,
     /// `script`, `reference`, or `asset`.
     pub class: String,
@@ -436,13 +439,14 @@ pub(crate) struct ResourceInfo {
 impl ResourceInfo {
     /// Whether the resource is a Markdown document, rendered like a concept
     /// body; anything else textual is shown verbatim.
-    pub(crate) fn is_markdown(&self) -> bool {
+    #[must_use]
+    pub fn is_markdown(&self) -> bool {
         self.detail == "text/markdown"
     }
 }
 
 /// A package file's exact bytes for a download.
-pub(crate) struct ExactBytes {
+pub struct ExactBytes {
     pub bytes: Vec<u8>,
     pub media_type: String,
     /// The file is a `SKILL.md` (named so on download; a resource keeps its
@@ -452,7 +456,7 @@ pub(crate) struct ExactBytes {
 
 /// One edge of the link graph, as stored.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Link {
+pub struct Link {
     pub bundle_id: i64,
     pub source_id: String,
     pub target_id: Option<String>,
@@ -470,7 +474,7 @@ pub(crate) struct Link {
 
 /// One row of `pgokf.concept_neighbors()`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Neighbor {
+pub struct Neighbor {
     pub bundle_id: i64,
     pub id: String,
     pub title: Option<String>,
@@ -484,7 +488,7 @@ pub(crate) struct Neighbor {
 /// catalog-wide graph; `degree` is the number of drawn edges it takes part
 /// in (per the selected [`EdgeSource`]).
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct GraphNode {
+pub struct GraphNode {
     pub bundle_id: i64,
     pub bundle_name: String,
     pub id: String,
@@ -497,8 +501,9 @@ pub(crate) struct GraphNode {
 
 /// Which edges a graph picture draws: authored Markdown links, typed
 /// relationships, or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EdgeSource {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeSource {
     Links,
     Relationships,
     Both,
@@ -506,7 +511,8 @@ pub(crate) enum EdgeSource {
 
 impl EdgeSource {
     /// The query-string value (`edges=<value>`).
-    pub(crate) fn as_str(self) -> &'static str {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Links => "links",
             Self::Relationships => "rels",
@@ -514,11 +520,13 @@ impl EdgeSource {
         }
     }
 
-    pub(crate) fn includes_links(self) -> bool {
+    #[must_use]
+    pub fn includes_links(self) -> bool {
         matches!(self, Self::Links | Self::Both)
     }
 
-    pub(crate) fn includes_relationships(self) -> bool {
+    #[must_use]
+    pub fn includes_relationships(self) -> bool {
         matches!(self, Self::Relationships | Self::Both)
     }
 }
@@ -526,7 +534,7 @@ impl EdgeSource {
 /// A directed edge between two graph nodes of one bundle, folded over
 /// parallel links, keeping the distinct link texts (a few) for inspection.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct GraphLink {
+pub struct GraphLink {
     pub bundle_id: i64,
     pub source: String,
     pub target: String,
@@ -539,7 +547,7 @@ pub(crate) struct GraphLink {
 /// pair's fold can mix directed and undirected rows, and every inspection
 /// surface renders each type with the direction it actually has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct RelationType {
+pub struct RelationType {
     pub name: String,
     pub undirected: bool,
 }
@@ -550,7 +558,7 @@ pub(crate) struct RelationType {
 /// row is undirected, so the client draws an arrow whenever at least one
 /// directed row remains.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct GraphRelationship {
+pub struct GraphRelationship {
     pub source_bundle_id: i64,
     pub source: String,
     pub target_bundle_id: i64,
@@ -562,7 +570,7 @@ pub(crate) struct GraphRelationship {
 
 /// A graph picture as nodes and edges.
 #[derive(Debug, Clone, Default, Serialize)]
-pub(crate) struct Graph {
+pub struct Graph {
     pub nodes: Vec<GraphNode>,
     pub links: Vec<GraphLink>,
     pub relationships: Vec<GraphRelationship>,
@@ -576,7 +584,7 @@ const EDGE_TEXTS: usize = 5;
 
 /// One row of `pgokf.concept_history()`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Version {
+pub struct Version {
     pub number: i64,
     pub valid_from: String,
     pub valid_to: Option<String>,
@@ -590,7 +598,7 @@ pub(crate) struct Version {
 /// One row of `pgokf.list_sync_log()`. The bundle and the counters are
 /// `None` for an `unregister` row, which outlives its bundle.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct SyncLogEntry {
+pub struct SyncLogEntry {
     pub id: i64,
     pub bundle_id: Option<i64>,
     pub bundle_path: Option<String>,
@@ -606,7 +614,7 @@ pub(crate) struct SyncLogEntry {
 
 /// One row of `pgokf.list_bundle_log()`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct BundleLogEntry {
+pub struct BundleLogEntry {
     pub directory: String,
     pub ordinal: i32,
     pub logged_at: Option<String>,
@@ -615,7 +623,7 @@ pub(crate) struct BundleLogEntry {
 
 /// One row of `pgokf.stale_concepts()`, with the concept's title joined in.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct StaleConcept {
+pub struct StaleConcept {
     pub bundle_id: i64,
     pub concept_id: String,
     pub path: String,
@@ -625,7 +633,7 @@ pub(crate) struct StaleConcept {
 
 /// One row of `pgokf.duplicate_concepts()`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct DuplicateGroup {
+pub struct DuplicateGroup {
     pub file_hash: String,
     pub occurrences: i64,
     pub bundle_ids: Vec<i64>,
@@ -634,7 +642,7 @@ pub(crate) struct DuplicateGroup {
 
 /// What a failed query means to the caller, derived from the error chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     /// No pooled connection became free in time.
     Busy,
     /// The database rejected a caller value (SQLSTATE class 22).
@@ -646,7 +654,8 @@ pub(crate) enum Failure {
 }
 
 /// Classify an error from this module for the HTTP layer.
-pub(crate) fn classify(error: &anyhow::Error) -> Failure {
+#[must_use]
+pub fn classify(error: &anyhow::Error) -> Failure {
     for cause in error.chain() {
         if let Some(PoolError::Timeout(_)) = cause.downcast_ref::<PoolError>() {
             return Failure::Busy;
@@ -670,7 +679,8 @@ pub(crate) fn classify(error: &anyhow::Error) -> Failure {
 }
 
 /// The `SQLSTATE` of the first `PostgreSQL` error in the chain, if any.
-pub(crate) fn sql_state(error: &anyhow::Error) -> Option<tokio_postgres::error::SqlState> {
+#[must_use]
+pub fn sql_state(error: &anyhow::Error) -> Option<tokio_postgres::error::SqlState> {
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
@@ -680,7 +690,8 @@ pub(crate) fn sql_state(error: &anyhow::Error) -> Option<tokio_postgres::error::
 
 /// The database's own message for an invalid-input failure, when there is
 /// one; these are written for callers (`limit_count must be ...`).
-pub(crate) fn db_message(error: &anyhow::Error) -> Option<String> {
+#[must_use]
+pub fn db_message(error: &anyhow::Error) -> Option<String> {
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
@@ -693,7 +704,9 @@ pub(crate) fn db_message(error: &anyhow::Error) -> Option<String> {
 /// needed on this side.
 const ISO: &str = "to_char($COL AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
 
-pub(crate) fn iso(column: &str) -> String {
+/// Render a timestamp column as an ISO-8601 UTC string in SQL.
+#[must_use]
+pub fn iso(column: &str) -> String {
     ISO.replace("$COL", column)
 }
 
@@ -712,10 +725,11 @@ fn col<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T> {
         .with_context(|| format!("reading column {index} of a catalog row"))
 }
 
+#[allow(clippy::missing_errors_doc)]
 impl Db {
     /// Build the pool. Each new connection is scoped to the tenant (when one
     /// is configured) and given the statement timeout before it is handed out.
-    pub(crate) fn connect(config: &DbConfig<'_>) -> Result<Self> {
+    pub fn connect(config: &DbConfig<'_>) -> Result<Self> {
         let mut session = Session::default()
             .statement_timeout(Duration::from_millis(config.statement_timeout_ms));
         if let Some(tenant) = config.tenant {
@@ -735,7 +749,7 @@ impl Db {
     /// statements through the reader role. The guard closes the connection
     /// instead of recycling it when the build is abandoned mid-flight
     /// (request timeout, client gone); call `finish` when it completed.
-    pub(crate) async fn checkout(&self) -> Result<Borrowed> {
+    pub async fn checkout(&self) -> Result<Borrowed> {
         self.client().await
     }
 
@@ -746,7 +760,7 @@ impl Db {
     /// Run one statement and return the rows it affected. Like every helper
     /// here, the connection goes back to the pool whether the statement
     /// succeeded or failed - a failed statement is not a broken connection.
-    pub(crate) async fn execute(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
+    pub async fn execute(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
         let client = self.client().await?;
         let affected = client
             .client()
@@ -758,17 +772,13 @@ impl Db {
     }
 
     /// Run a query that must return exactly one row.
-    pub(crate) async fn query_one(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row> {
+    pub async fn query_one(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row> {
         self.query_opt(sql, params)
             .await?
             .context("the catalog returned no row where one was expected")
     }
 
-    pub(crate) async fn query(
-        &self,
-        sql: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>> {
+    pub async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>> {
         let client = self.client().await?;
         let rows = client
             .client()
@@ -779,7 +789,7 @@ impl Db {
         rows
     }
 
-    pub(crate) async fn query_opt(
+    pub async fn query_opt(
         &self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -812,23 +822,23 @@ impl Db {
     }
 
     /// `pgokf.health()`.
-    pub(crate) async fn health(&self) -> Result<Value> {
+    pub async fn health(&self) -> Result<Value> {
         self.json("SELECT pgokf.health()").await
     }
 
     /// `pgokf.search_index_status()`.
-    pub(crate) async fn index_status(&self) -> Result<Value> {
+    pub async fn index_status(&self) -> Result<Value> {
         self.json("SELECT pgokf.search_index_status()").await
     }
 
     /// `pgokf.get_config()`.
-    pub(crate) async fn config(&self) -> Result<Value> {
+    pub async fn config(&self) -> Result<Value> {
         self.json("SELECT pgokf.get_config()").await
     }
 
     /// The loaded library version (`pgokf.version()`) and the installed SQL
     /// version, which must agree after an upgrade.
-    pub(crate) async fn versions(&self) -> Result<(String, String)> {
+    pub async fn versions(&self) -> Result<(String, String)> {
         let row = self
             .query_opt(
                 "SELECT pgokf.version(),
@@ -844,7 +854,7 @@ impl Db {
     }
 
     /// `pgokf.catalog_stats()`.
-    pub(crate) async fn catalog_stats(&self) -> Result<Vec<BundleStat>> {
+    pub async fn catalog_stats(&self) -> Result<Vec<BundleStat>> {
         let sql = format!(
             "SELECT s.bundle_id, {}, s.enabled, s.source_type, s.file_count, s.indexed_concepts,
                     s.link_count, s.resolved_link_count, {}, EXTRACT(EPOCH FROM s.sync_age)::bigint,
@@ -884,13 +894,13 @@ impl Db {
     }
 
     /// `pgokf.list_bundles()`.
-    pub(crate) async fn bundles(&self) -> Result<Vec<BundleInfo>> {
+    pub async fn bundles(&self) -> Result<Vec<BundleInfo>> {
         self.query_map(&Self::bundles_sql(""), &[], bundle_info)
             .await
     }
 
     /// One bundle from `pgokf.list_bundles()`; `None` when it is not visible.
-    pub(crate) async fn bundle(&self, id: i64) -> Result<Option<BundleInfo>> {
+    pub async fn bundle(&self, id: i64) -> Result<Option<BundleInfo>> {
         self.query_opt(&Self::bundles_sql("WHERE b.id = $1"), &[&id])
             .await?
             .as_ref()
@@ -901,7 +911,7 @@ impl Db {
     /// Every concept of one visible bundle (up to `cap`) for the builder's
     /// file picker: identity, path, type, title, and whether it is a skill
     /// package or a package member.
-    pub(crate) async fn bundle_tree(&self, bundle_id: i64, cap: i64) -> Result<Vec<TreeEntry>> {
+    pub async fn bundle_tree(&self, bundle_id: i64, cap: i64) -> Result<Vec<TreeEntry>> {
         self.query_map(
             "SELECT c.id, c.path, c.type, c.title,
                     (sk.concept_id IS NOT NULL),
@@ -934,7 +944,7 @@ impl Db {
 
     /// Whether the catalog keeps document sources (`store_source`), which
     /// the human workflow needs to rebuild a content bundle.
-    pub(crate) async fn keeps_sources(&self) -> Result<bool> {
+    pub async fn keeps_sources(&self) -> Result<bool> {
         Ok(self.config().await?["store_source"]
             .as_bool()
             .unwrap_or(false))
@@ -952,7 +962,7 @@ impl Db {
     /// # Errors
     ///
     /// The catalog cannot be read.
-    pub(crate) async fn content_name_is_only(&self, name: &str, id: i64) -> Result<bool> {
+    pub async fn content_name_is_only(&self, name: &str, id: i64) -> Result<bool> {
         let row = self
             .query_one(
                 "SELECT count(*), min(b.id)
@@ -976,7 +986,7 @@ impl Db {
     /// # Errors
     ///
     /// The catalog cannot be read.
-    pub(crate) async fn bundle_carries_unstored(&self, bundle_id: i64) -> Result<Option<String>> {
+    pub async fn bundle_carries_unstored(&self, bundle_id: i64) -> Result<Option<String>> {
         let row = self
             .query_one(
                 "SELECT b.okf_version IS NOT NULL,
@@ -997,14 +1007,14 @@ impl Db {
 
     /// Lightweight connectivity check for unauthenticated liveness/readiness
     /// probes (`GET /healthz`).
-    pub(crate) async fn ping(&self) -> Result<()> {
+    pub async fn ping(&self) -> Result<()> {
         self.query_one("SELECT 1", &[]).await?;
         Ok(())
     }
 
     /// Package roots of all Agent Skills stored in `bundle_id`, used to block
     /// document uploads/edits/deletions from mutating skill packages.
-    pub(crate) async fn skill_package_roots(&self, bundle_id: i64) -> Result<Vec<String>> {
+    pub async fn skill_package_roots(&self, bundle_id: i64) -> Result<Vec<String>> {
         self.query_map(
             "SELECT package_root FROM pgokf.skills WHERE bundle_id = $1",
             &[&bundle_id],
@@ -1026,7 +1036,7 @@ impl Db {
     /// # Errors
     ///
     /// The catalog cannot be reached.
-    pub(crate) async fn lock_content_bundle(&self, name: &str) -> Result<ContentLock> {
+    pub async fn lock_content_bundle(&self, name: &str) -> Result<ContentLock> {
         let held = self.checkout().await?;
         // Bounded: a writer that has wedged holding this lock must not stop
         // every other writer for ever.
@@ -1069,7 +1079,7 @@ impl Db {
     /// # Errors
     ///
     /// A catalog query failure.
-    pub(crate) async fn content_bundle_exists(&self, name: &str) -> Result<bool> {
+    pub async fn content_bundle_exists(&self, name: &str) -> Result<bool> {
         let path = format!("content:{name}");
         Ok(self
             .query_opt("SELECT 1 FROM pgokf.bundles WHERE path = $1", &[&path])
@@ -1079,7 +1089,7 @@ impl Db {
 
     /// The content bundles (registered from in-memory content, so the UI
     /// can resync them) that are enabled and not retired.
-    pub(crate) async fn content_bundles(&self) -> Result<Vec<ContentBundle>> {
+    pub async fn content_bundles(&self) -> Result<Vec<ContentBundle>> {
         self.query_map(
             "SELECT id, path, name, file_count
              FROM pgokf.bundles
@@ -1100,7 +1110,7 @@ impl Db {
 
     /// One content bundle by id, or `None` when the bundle is not a content
     /// bundle (a filesystem or object-store bundle is edited at its source).
-    pub(crate) async fn content_bundle(&self, id: i64) -> Result<Option<ContentBundle>> {
+    pub async fn content_bundle(&self, id: i64) -> Result<Option<ContentBundle>> {
         let rows = self
             .query_map(
                 "SELECT id, path, name, file_count
@@ -1127,7 +1137,7 @@ impl Db {
     ///
     /// A concept whose bytes are not stored (the catalog did not keep
     /// sources when it was ingested): the bundle cannot be rebuilt.
-    pub(crate) async fn bundle_files(&self, bundle_id: i64) -> Result<Vec<BundleFile>> {
+    pub async fn bundle_files(&self, bundle_id: i64) -> Result<Vec<BundleFile>> {
         let rows = self
             .query_map(
                 "SELECT c.path, coalesce(sk.skill_md, sc.exact_bytes, rd.exact_bytes, s.raw_content)
@@ -1157,11 +1167,7 @@ impl Db {
 
     /// Create or resync a content bundle from a full snapshot of its files
     /// (`pgokf.register_bundle_content`; a `pgokf_writer` connection).
-    pub(crate) async fn register_content(
-        &self,
-        name: &str,
-        files: &[BundleFile],
-    ) -> Result<SyncOutcome> {
+    pub async fn register_content(&self, name: &str, files: &[BundleFile]) -> Result<SyncOutcome> {
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         let contents: Vec<&[u8]> = files.iter().map(|f| f.bytes.as_slice()).collect();
         let row = self
@@ -1182,7 +1188,7 @@ impl Db {
 
     /// Concepts of content bundles that no human has verified yet, oldest
     /// change first: the review queue.
-    pub(crate) async fn review_queue(&self, limit: i64) -> Result<Vec<ReviewItem>> {
+    pub async fn review_queue(&self, limit: i64) -> Result<Vec<ReviewItem>> {
         let sql = format!(
             "SELECT c.bundle_id, {}, c.id, c.path, c.title, c.type, p.status,
                     coalesce(p.trust_tier, 'unverified'), p.generated_by, {}
@@ -1217,7 +1223,7 @@ impl Db {
     /// Every bundle for the admin page, retired ones included, each with its
     /// producer-attested freshness state (the bundle-scope row of the
     /// reader-granted `pgokf.effective_freshness` projection).
-    pub(crate) async fn admin_bundles(&self) -> Result<Vec<AdminBundle>> {
+    pub async fn admin_bundles(&self) -> Result<Vec<AdminBundle>> {
         let sql = format!(
             "SELECT b.id, b.path, {}, b.source_type, b.enabled, (b.retired_at IS NOT NULL),
                     b.file_count, {}, f.state
@@ -1245,7 +1251,7 @@ impl Db {
     }
 
     /// A bundle's source type and path as the database sees it.
-    pub(crate) async fn bundle_source(&self, id: i64) -> Result<Option<(String, String)>> {
+    pub async fn bundle_source(&self, id: i64) -> Result<Option<(String, String)>> {
         let row = self
             .query_opt(
                 "SELECT source_type, path FROM pgokf.bundles
@@ -1264,7 +1270,7 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn refresh_bundle(&self, id: i64) -> Result<SyncOutcome> {
+    pub async fn refresh_bundle(&self, id: i64) -> Result<SyncOutcome> {
         let row = self
             .query_opt(
                 "SELECT r.bundle_id, r.added, r.updated, r.removed FROM pgokf.refresh_bundle($1) r",
@@ -1280,7 +1286,7 @@ impl Db {
         })
     }
 
-    pub(crate) async fn set_bundle_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+    pub async fn set_bundle_enabled(&self, id: i64, enabled: bool) -> Result<()> {
         self.bundle_op(
             "SELECT * FROM pgokf.set_bundle_enabled($1, $2)",
             &[&id, &enabled],
@@ -1288,7 +1294,7 @@ impl Db {
         .await
     }
 
-    pub(crate) async fn retire_bundle(&self, id: i64, retire: bool) -> Result<()> {
+    pub async fn retire_bundle(&self, id: i64, retire: bool) -> Result<()> {
         if retire {
             self.bundle_op("SELECT * FROM pgokf.retire_bundle($1)", &[&id])
                 .await
@@ -1298,7 +1304,7 @@ impl Db {
         }
     }
 
-    pub(crate) async fn unregister_bundle(&self, id: i64) -> Result<()> {
+    pub async fn unregister_bundle(&self, id: i64) -> Result<()> {
         self.bundle_op("SELECT * FROM pgokf.unregister_bundle($1)", &[&id])
             .await
     }
@@ -1308,7 +1314,7 @@ impl Db {
     /// Returns the deterministic job name. The function is admin-tier
     /// (`pgokf_admin`) and raises `22023` when `pg_cron` is absent or the
     /// schedule is malformed.
-    pub(crate) async fn schedule_refresh(&self, id: i64, schedule: &str) -> Result<String> {
+    pub async fn schedule_refresh(&self, id: i64, schedule: &str) -> Result<String> {
         let row = self
             .query_opt("SELECT pgokf.schedule_refresh($1, $2)", &[&id, &schedule])
             .await?
@@ -1319,7 +1325,7 @@ impl Db {
     /// Remove a bundle's scheduled refresh (`pgokf.unschedule_refresh`):
     /// `true` when a job was removed, `false` for a clean no-op (no
     /// `pg_cron`, or no such job).
-    pub(crate) async fn unschedule_refresh(&self, id: i64) -> Result<bool> {
+    pub async fn unschedule_refresh(&self, id: i64) -> Result<bool> {
         let row = self
             .query_opt("SELECT pgokf.unschedule_refresh($1)", &[&id])
             .await?
@@ -1342,7 +1348,7 @@ impl Db {
     /// this database), `42P01`/`42883` (a skewed or partial install), and
     /// `42501` (the `EXECUTE` grant is missing) as "schedules not
     /// visible", not as page failures.
-    pub(crate) async fn refresh_schedules(&self) -> Result<Vec<RefreshSchedule>> {
+    pub async fn refresh_schedules(&self) -> Result<Vec<RefreshSchedule>> {
         self.query_map(REFRESH_SCHEDULES_SQL, &[], |r| {
             Ok(RefreshSchedule {
                 bundle_id: col(r, 0)?,
@@ -1361,7 +1367,7 @@ impl Db {
     /// where this database has no `ast_graph` schema the read fails with
     /// `42P01` (and with `42501` where the grant is missing), which
     /// callers surface as an explained "unknown", not a page failure.
-    pub(crate) async fn registry_repositories(&self) -> Result<Vec<RegistryRepository>> {
+    pub async fn registry_repositories(&self) -> Result<Vec<RegistryRepository>> {
         self.query_map(REGISTRY_REPOSITORIES_SQL, &[], |r| {
             Ok(RegistryRepository {
                 id: col(r, 0)?,
@@ -1384,7 +1390,7 @@ impl Db {
     /// producer, so an id naming another tenant's row - or no row at all -
     /// is refused identically, never revealing which. A malformed id reads
     /// as not visible too (the `22P02` cast failure becomes `false`).
-    pub(crate) async fn registry_repository_visible(&self, id: &str) -> Result<bool> {
+    pub async fn registry_repository_visible(&self, id: &str) -> Result<bool> {
         match self.query_one(REGISTRY_VISIBLE_SQL, &[&id]).await {
             Ok(row) => Ok(row.get(0)),
             Err(error)
@@ -1401,7 +1407,7 @@ impl Db {
     /// (`pgokf.registry_set_status`, admin-tier, `SECURITY DEFINER` over the
     /// producer's table). The id is bound as text and cast in SQL, so a
     /// malformed one is the catalog's `22P02` input error, not a panic.
-    pub(crate) async fn registry_set_status(&self, id: &str, status: &str) -> Result<()> {
+    pub async fn registry_set_status(&self, id: &str, status: &str) -> Result<()> {
         self.execute(
             "SELECT pgokf.registry_set_status($1::text::uuid, $2)",
             &[&id, &status],
@@ -1413,7 +1419,7 @@ impl Db {
     /// Set one registered repository's poll interval in seconds
     /// (`pgokf.registry_set_poll_interval`, admin-tier). The id is bound as
     /// text and cast in SQL, exactly like [`Db::registry_set_status`].
-    pub(crate) async fn registry_set_poll_interval(&self, id: &str, seconds: i32) -> Result<()> {
+    pub async fn registry_set_poll_interval(&self, id: &str, seconds: i32) -> Result<()> {
         self.execute(
             "SELECT pgokf.registry_set_poll_interval($1::text::uuid, $2)",
             &[&id, &seconds],
@@ -1423,11 +1429,7 @@ impl Db {
     }
 
     /// Register a directory bundle at a path the database server can read.
-    pub(crate) async fn register_bundle(
-        &self,
-        path: &str,
-        name: Option<&str>,
-    ) -> Result<SyncOutcome> {
+    pub async fn register_bundle(&self, path: &str, name: Option<&str>) -> Result<SyncOutcome> {
         let row = self
             .query_opt(
                 "SELECT r.bundle_id, r.added, r.updated, r.removed
@@ -1445,7 +1447,7 @@ impl Db {
     }
 
     /// Concepts whose current content a person produced (`generated.by`).
-    pub(crate) async fn produced_by(&self, actor: &str, limit: i64) -> Result<Vec<PersonalItem>> {
+    pub async fn produced_by(&self, actor: &str, limit: i64) -> Result<Vec<PersonalItem>> {
         let sql = format!(
             "SELECT c.bundle_id, {}, c.id, c.path, c.title, c.type,
                     coalesce(p.trust_tier, 'unverified'), {}
@@ -1462,7 +1464,7 @@ impl Db {
     }
 
     /// Concepts a person verified.
-    pub(crate) async fn verified_by(&self, actor: &str, limit: i64) -> Result<Vec<PersonalItem>> {
+    pub async fn verified_by(&self, actor: &str, limit: i64) -> Result<Vec<PersonalItem>> {
         let sql = format!(
             "SELECT DISTINCT ON (c.bundle_id, c.id) c.bundle_id, {}, c.id, c.path, c.title, c.type,
                     coalesce(p.trust_tier, 'unverified'), {}
@@ -1482,7 +1484,7 @@ impl Db {
 
     /// Up to `limit` concepts of one bundle ordered by path, starting after
     /// `after_path` (keyset paging for large bundles).
-    pub(crate) async fn bundle_concepts(
+    pub async fn bundle_concepts(
         &self,
         bundle_id: i64,
         after_path: Option<&str>,
@@ -1509,7 +1511,7 @@ impl Db {
     /// (the cursor carries the id; path order differs from id order around
     /// `-` and `.`), and scoped like `concept_search`: enabled, unretired
     /// bundles and the provenance row's own status and trust tier.
-    pub(crate) async fn browse(
+    pub async fn browse(
         &self,
         q: &SearchQuery,
         after: Option<(i64, &str)>,
@@ -1557,7 +1559,7 @@ impl Db {
     }
 
     /// `pgokf.list_sync_log(bundle_id, max_rows)`.
-    pub(crate) async fn sync_log(
+    pub async fn sync_log(
         &self,
         bundle_id: Option<i64>,
         max_rows: i32,
@@ -1586,11 +1588,7 @@ impl Db {
     }
 
     /// `pgokf.list_bundle_log(bundle_id, NULL, max_rows)`.
-    pub(crate) async fn bundle_log(
-        &self,
-        bundle_id: i64,
-        max_rows: i32,
-    ) -> Result<Vec<BundleLogEntry>> {
+    pub async fn bundle_log(&self, bundle_id: i64, max_rows: i32) -> Result<Vec<BundleLogEntry>> {
         let sql = format!(
             "SELECT directory, ordinal, {}, entry FROM pgokf.list_bundle_log($1, NULL, $2)",
             iso("logged_at")
@@ -1617,7 +1615,7 @@ impl Db {
     /// a non-C collation orders differently, and tied hits can page-skip.)
     /// The keyset cursor is a global cutoff, so passing it to every
     /// per-type call keeps the merged pages gapless.
-    pub(crate) async fn search(&self, q: &SearchQuery, limit: i32) -> Result<Vec<Hit>> {
+    pub async fn search(&self, q: &SearchQuery, limit: i32) -> Result<Vec<Hit>> {
         if q.type_filter_impossible() {
             return Ok(Vec::new());
         }
@@ -1680,7 +1678,7 @@ impl Db {
     /// come back empty or underfilled while eligible hits of the selected
     /// types exist. A group that expanded to nothing short-circuits to no
     /// rows in every mode, before any statement runs.
-    pub(crate) async fn search_with_embedding(
+    pub async fn search_with_embedding(
         &self,
         q: &SearchQuery,
         embedding: &[f32],
@@ -1714,7 +1712,7 @@ impl Db {
     /// presentation bound - expanding a group against a capped list would
     /// drop every type beyond the cap and could make a selected group
     /// falsely match nothing.
-    pub(crate) async fn catalog_types(&self, bundle_id: Option<i64>) -> Result<Vec<String>> {
+    pub async fn catalog_types(&self, bundle_id: Option<i64>) -> Result<Vec<String>> {
         self.query_map(CATALOG_TYPES_SQL, &[&bundle_id], |r| col(r, 0))
             .await
     }
@@ -1722,7 +1720,7 @@ impl Db {
     /// `pgokf.search_facets` for one facet name (`type`, `bundle`, `tag`,
     /// `status`, `trust_tier`) over the query's matches. A multi-type query
     /// sums one bucket list per type, as [`Self::search`] does.
-    pub(crate) async fn facets(&self, q: &SearchQuery, facet: &str) -> Result<Vec<Facet>> {
+    pub async fn facets(&self, q: &SearchQuery, facet: &str) -> Result<Vec<Facet>> {
         if q.type_filter_impossible() {
             return Ok(Vec::new());
         }
@@ -1767,11 +1765,7 @@ impl Db {
     /// Facets over the whole visible catalog (optionally one bundle), for
     /// the search page before a query is typed; `search_facets` needs query
     /// text, so these read the projection tables directly.
-    pub(crate) async fn catalog_facets(
-        &self,
-        bundle_id: Option<i64>,
-        facet: &str,
-    ) -> Result<Vec<Facet>> {
+    pub async fn catalog_facets(&self, bundle_id: Option<i64>, facet: &str) -> Result<Vec<Facet>> {
         let (expr, from) = match facet {
             "type" => ("c.type", ""),
             "tag" => ("t.tag", ", LATERAL unnest(c.tags) AS t(tag)"),
@@ -1798,11 +1792,7 @@ impl Db {
     /// One concept with its metadata and provenance; `None` when it is not
     /// visible to this session (missing, other tenant, disabled or retired
     /// bundle are indistinguishable by design, as in `concept_search`).
-    pub(crate) async fn concept(
-        &self,
-        bundle_id: i64,
-        concept_id: &str,
-    ) -> Result<Option<ConceptDetail>> {
+    pub async fn concept(&self, bundle_id: i64, concept_id: &str) -> Result<Option<ConceptDetail>> {
         let sql = format!(
             "SELECT c.bundle_id, {}, c.id, c.path, c.type, c.title, c.description,
                     coalesce(c.tags, '{{}}'), c.resource, c.body_text, c.file_hash,
@@ -1925,11 +1915,7 @@ impl Db {
     }
 
     /// Outgoing and incoming links of one concept.
-    pub(crate) async fn links(
-        &self,
-        bundle_id: i64,
-        concept_id: &str,
-    ) -> Result<(Vec<Link>, Vec<Link>)> {
+    pub async fn links(&self, bundle_id: i64, concept_id: &str) -> Result<(Vec<Link>, Vec<Link>)> {
         let outgoing = self
             .query_map(
                 "SELECT l.bundle_id, l.source_id, l.target_id, l.link_text, l.target_path,
@@ -1960,7 +1946,7 @@ impl Db {
     }
 
     /// `pgokf.concept_neighbors(concept_id, max_hops, bundle_id)`.
-    pub(crate) async fn neighbors(
+    pub async fn neighbors(
         &self,
         bundle_id: i64,
         concept_id: &str,
@@ -1987,7 +1973,7 @@ impl Db {
     /// `pgokf.concept_neighbors()` reaches within `max_hops`, and the edges
     /// the selected sources draw among that set (the node set itself is the
     /// link neighborhood either way). Empty when the seed is not visible.
-    pub(crate) async fn graph(
+    pub async fn graph(
         &self,
         bundle_id: i64,
         concept_id: &str,
@@ -2023,7 +2009,7 @@ impl Db {
     /// is empty) and the edges the selected sources draw among them. The
     /// degree that ranks and cuts the nodes counts exactly the edges the
     /// selected sources draw, from one aggregate, not a probe per concept.
-    pub(crate) async fn catalog_graph(
+    pub async fn catalog_graph(
         &self,
         bundle_ids: &[i64],
         types: &[String],
@@ -2151,12 +2137,7 @@ impl Db {
     }
 
     /// `pgokf.find_similar(concept_id, bundle_id, limit)`.
-    pub(crate) async fn similar(
-        &self,
-        bundle_id: i64,
-        concept_id: &str,
-        limit: i32,
-    ) -> Result<Vec<Hit>> {
+    pub async fn similar(&self, bundle_id: i64, concept_id: &str, limit: i32) -> Result<Vec<Hit>> {
         self.query_map(
             "SELECT bundle_id, concept_id, path, title, type, rank, headline
              FROM pgokf.find_similar($1, $2, $3)",
@@ -2167,7 +2148,7 @@ impl Db {
     }
 
     /// `pgokf.concept_history(bundle_id, concept_id, max_rows)`.
-    pub(crate) async fn history(
+    pub async fn history(
         &self,
         bundle_id: i64,
         concept_id: &str,
@@ -2195,11 +2176,7 @@ impl Db {
 
     /// The skill package a concept is the manifest of, with its resources,
     /// from the projection tables (an unaudited read: no bytes).
-    pub(crate) async fn package(
-        &self,
-        bundle_id: i64,
-        concept_id: &str,
-    ) -> Result<Option<PackageInfo>> {
+    pub async fn package(&self, bundle_id: i64, concept_id: &str) -> Result<Option<PackageInfo>> {
         let Some(row) = self
             .query_opt(
                 "SELECT coalesce(agent_skill->>'name', ''), package_root, package_hash, visibility
@@ -2234,7 +2211,7 @@ impl Db {
     /// The resources of several packages at once (one query), keyed by
     /// `(bundle_id, skill concept id)`, without the text: what a preview
     /// needs to list every file of every selected package.
-    pub(crate) async fn package_resources(
+    pub async fn package_resources(
         &self,
         packages: &[(i64, String)],
     ) -> Result<BTreeMap<(i64, String), Vec<ResourceInfo>>> {
@@ -2265,11 +2242,7 @@ impl Db {
     }
 
     /// The package resource a concept is, when it is one.
-    pub(crate) async fn resource(
-        &self,
-        bundle_id: i64,
-        concept_id: &str,
-    ) -> Result<Option<ResourceInfo>> {
+    pub async fn resource(&self, bundle_id: i64, concept_id: &str) -> Result<Option<ResourceInfo>> {
         self.query_opt(
             &format!("{RESOURCE_ROWS} WHERE r.bundle_id = $1 AND r.concept_id = $2"),
             &[&bundle_id, &concept_id],
@@ -2285,7 +2258,7 @@ impl Db {
     /// `get_script`, `get_reference`); `None` when the concept is none of
     /// those, or its bundle is retired (the page rule). This is the download
     /// path, not the page path.
-    pub(crate) async fn exact_bytes(
+    pub async fn exact_bytes(
         &self,
         bundle_id: i64,
         concept_id: &str,
@@ -2341,7 +2314,7 @@ impl Db {
     /// `pgokf.get_concept_source(bundle_id, concept_id)`: the exact stored
     /// bytes for a download. This is the audited read (the extension logs
     /// it), which is why page rendering does not use it.
-    pub(crate) async fn source_bytes(&self, bundle_id: i64, concept_id: &str) -> Result<Vec<u8>> {
+    pub async fn source_bytes(&self, bundle_id: i64, concept_id: &str) -> Result<Vec<u8>> {
         let row = self
             .query_opt(
                 "SELECT pgokf.get_concept_source($1, $2)",
@@ -2353,7 +2326,7 @@ impl Db {
     }
 
     /// `pgokf.stale_concepts(NULL, NULL)` with each concept's title.
-    pub(crate) async fn stale(&self) -> Result<Vec<StaleConcept>> {
+    pub async fn stale(&self) -> Result<Vec<StaleConcept>> {
         let sql = format!(
             "SELECT s.bundle_id, s.concept_id, s.path, c.title, {}
              FROM pgokf.stale_concepts(NULL, NULL) s
@@ -2374,7 +2347,7 @@ impl Db {
     }
 
     /// `pgokf.duplicate_concepts(NULL, 2)`.
-    pub(crate) async fn duplicates(&self) -> Result<Vec<DuplicateGroup>> {
+    pub async fn duplicates(&self) -> Result<Vec<DuplicateGroup>> {
         self.query_map(
             "SELECT file_hash, occurrences, bundle_ids, concept_ids
              FROM pgokf.duplicate_concepts(NULL, 2) ORDER BY occurrences DESC LIMIT 200",
@@ -2398,7 +2371,7 @@ impl Db {
 /// [`ContentLock::release`] unlocks and returns the connection to the pool.
 /// Dropping it without that is safe but wasteful: the connection is closed,
 /// which is what releases the session lock.
-pub(crate) struct ContentLock {
+pub struct ContentLock {
     held: Borrowed,
     name: String,
 }
@@ -2409,7 +2382,7 @@ impl ContentLock {
     /// Dropping the lock without this is safe - the connection closes and
     /// `PostgreSQL` releases a session lock with its session - it merely costs
     /// the pool a connection, so the callers release explicitly.
-    pub(crate) async fn release(self) {
+    pub async fn release(self) {
         // The bound was set on the session, and the pool hands this
         // connection on as it is, so it is put back as it was found.
         let released = self
@@ -2711,8 +2684,13 @@ fn link(r: &Row) -> Result<Link> {
 
 /// A pool to a port nothing listens on, for tests of what a catalog outage
 /// does to a code path: every checkout fails, quickly, and nothing panics.
-#[cfg(test)]
-pub(crate) fn dead_db() -> Db {
+///
+/// # Panics
+///
+/// Never panics: building a pool for a valid URL requires no live server.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn dead_db() -> Db {
     Db::connect(&DbConfig {
         database_url: "postgresql://nobody:nothing@127.0.0.1:9/okf",
         force_tls: false,

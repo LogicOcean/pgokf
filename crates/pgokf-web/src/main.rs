@@ -9,23 +9,21 @@
 //! Configuration is by flags or `OKF_*` environment variables like the
 //! other companions; the companions image ships the binary.
 
+mod api_v1;
 mod auth;
 mod config;
-mod db;
 mod graph;
-mod links;
-mod markdown;
-mod mcp_tokens;
 mod oidc;
-mod producer;
 mod provider;
 mod provider_settings;
 mod routes;
 mod seal;
 mod session_store;
-mod store;
-mod type_groups;
 mod user_store;
+
+pub(crate) use pgokf_service::{
+    CatalogService, db, links, markdown, mcp_tokens, producer, store, type_groups,
+};
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -38,7 +36,9 @@ use pgokf_companion::embed_sync::{self, ReconcileConfig};
 use pgokf_companion::embeddings::{EmbedAuth, EmbeddingsClient};
 use pgokf_companion::mcp_token::Role as McpRole;
 
-use crate::auth::{Authenticator, Cidr, HeaderAuth, Role, RoleMapping, Sessions, UsersAuth};
+use crate::auth::{
+    Authenticator, Cidr, HeaderAuth, Role, RoleMapping, ServiceTokenAuth, Sessions, UsersAuth,
+};
 use crate::config::{Cli, Command, McpTokenCommand, UserCommand};
 use crate::db::{Db, DbConfig};
 use crate::mcp_tokens::{McpTokenStore, McpTokens, Minted};
@@ -117,27 +117,28 @@ async fn main() -> Result<()> {
     let mcp_tokens = identity
         .clone()
         .map(|identity| McpTokens::new(McpTokenStore::Pg(identity), cli.tenant.clone()));
+    let service_token = build_service_token(&cli)?;
+    let service = Arc::new(CatalogService::new(
+        pgokf_service::service::CatalogServiceConfig {
+            db,
+            writer,
+            mcp_tokens,
+            stores,
+            embedder,
+            embed_sync_trigger,
+            producer,
+            catalog_name,
+            tenant: cli.tenant.clone(),
+            version: version.clone(),
+        },
+    ));
     let app = Arc::new(App {
-        db,
-        writer,
-        mcp_tokens,
+        service,
         auth: authenticator,
+        service_token,
         trusted_proxies,
-        rebuilds: tokio::sync::Mutex::new(()),
-        builds: tokio::sync::Semaphore::new(routes::MAX_PLUGIN_BUILDS),
-        stores,
-        embedder,
-        embed_sync_trigger,
-        producer,
-        catalog_name,
         portal_url: cli.portal_url.clone(),
         portal_label: cli.resolved_portal_label(),
-        tenant: cli.tenant.clone(),
-        version: version.clone(),
-        #[cfg(test)]
-        registry_visible: None,
-        #[cfg(test)]
-        registry_rows: None,
     });
     let router = routes::router(app.clone());
 
@@ -165,6 +166,19 @@ async fn main() -> Result<()> {
     }
     eprintln!("pgokf-web: stopped");
     Ok(())
+}
+
+fn build_service_token(cli: &Cli) -> Result<Option<ServiceTokenAuth>> {
+    let Some(token) = cli.service_token.as_deref() else {
+        return Ok(None);
+    };
+    let max_role = Role::parse(&cli.service_token_max_role).with_context(|| {
+        format!(
+            "unknown --service-token-max-role {:?}",
+            cli.service_token_max_role
+        )
+    })?;
+    Ok(Some(ServiceTokenAuth::new(token, max_role)?))
 }
 
 fn spawn_embed_listener(

@@ -2844,6 +2844,25 @@ name = "pgokf-process-handle"
 version = "0.8.0"
 
 [[package]]
+name = "pgokf-service"
+version = "0.8.0"
+dependencies = [
+ "ammonia",
+ "anyhow",
+ "getrandom 0.4.3",
+ "okf-parser",
+ "pgokf-companion",
+ "pgokf-pgconn",
+ "pgokf-workspace",
+ "pulldown-cmark",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
 name = "pgokf-verifier"
 version = "0.8.0"
 dependencies = [
@@ -2888,6 +2907,7 @@ dependencies = [
  "okf-parser",
  "pgokf-companion",
  "pgokf-pgconn",
+ "pgokf-service",
  "pgokf-workspace",
  "pulldown-cmark",
  "reqwest",

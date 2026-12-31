@@ -19,15 +19,17 @@ use crate::links::LinkTarget;
 /// escaped by the sanitizer rather than passed through. Headings without an
 /// explicit `{#id}` get a GitHub-style slug id so a document's own
 /// table-of-contents anchors resolve.
-pub(crate) fn render(markdown: &str) -> String {
+#[must_use]
+pub fn render(markdown: &str) -> String {
     render_with_links(markdown, &|_| LinkTarget::Keep)
 }
 
 /// [`render`] with body links classified through `resolve`: a resolved
 /// concept gets its page href, a dead concept path becomes plain marked-up
 /// text, and anything else keeps its href. Images are left alone; the
-/// sanitizer only admits same-origin images anyway (see [`sanitize`]).
-pub(crate) fn render_with_links(markdown: &str, resolve: &dyn Fn(&str) -> LinkTarget) -> String {
+/// sanitizer only admits same-origin images anyway.
+#[must_use]
+pub fn render_with_links(markdown: &str, resolve: &dyn Fn(&str) -> LinkTarget) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -147,7 +149,8 @@ fn slug(text: &str) -> String {
 
 /// Drop a leading YAML frontmatter block (`---` ... `---`) from an OKF
 /// concept file, leaving the Markdown body.
-pub(crate) fn strip_frontmatter(source: &str) -> &str {
+#[must_use]
+pub fn strip_frontmatter(source: &str) -> &str {
     let rest = source.strip_prefix("\u{feff}").unwrap_or(source);
     let Some(after_open) = rest.strip_prefix("---") else {
         return source;
@@ -170,7 +173,8 @@ pub(crate) fn strip_frontmatter(source: &str) -> &str {
 /// Drop a leading ATX `# Heading` whose text equals `title`, so a page that
 /// already shows the concept title as its header does not repeat it. Only
 /// the first non-blank line is considered; anything else is returned intact.
-pub(crate) fn strip_leading_title<'a>(body: &'a str, title: &str) -> &'a str {
+#[must_use]
+pub fn strip_leading_title<'a>(body: &'a str, title: &str) -> &'a str {
     let trimmed = body.trim_start_matches(['\r', '\n']);
     let Some(first) = trimmed.lines().next() else {
         return body;
@@ -188,7 +192,8 @@ pub(crate) fn strip_leading_title<'a>(body: &'a str, title: &str) -> &'a str {
 
 /// Escape text for an HTML text node or attribute value (`&`, `<`, `>`,
 /// `"`), the one escaper the hand-built SVG and the `linkify` filter share.
-pub(crate) fn escape(value: &str) -> String {
+#[must_use]
+pub fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -204,7 +209,8 @@ pub(crate) fn escape(value: &str) -> String {
 
 /// Sanitize a `ts_headline` snippet: keep only the `<b>` highlight markup the
 /// database emits, escape everything else.
-pub(crate) fn headline(snippet: &str) -> String {
+#[must_use]
+pub fn headline(snippet: &str) -> String {
     Builder::empty()
         .tags(std::collections::HashSet::from(["b"]))
         .clean(snippet)

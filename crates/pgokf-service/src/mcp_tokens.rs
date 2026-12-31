@@ -2,37 +2,44 @@
 //! The bearer tokens that let an MCP client call `pgokf-mcp` over HTTP,
 //! minted here and kept in the catalog (`pgokf_web.mcp_tokens`) as digests.
 //!
-//! The Admin page (and `pgokf-web mcp-token`) is where an operator makes
-//! one: the token is shown once, on the page that minted it, and only its
-//! SHA-256 digest is stored - so a token can be named, listed, and revoked
-//! here but never read back. `pgokf-mcp` authenticates a request by asking
-//! the catalog whose digest it holds (`pgokf.mcp_token_bearer`), so a token
-//! revoked here is refused there with the next request. The table is
-//! `pgokf_writer`'s and is reached through the identity pool - small, and
-//! never behind the human workflow's minute-long resyncs, so the Admin page
-//! answers while a bundle rebuilds.
+//! The Admin page, `/api/v1/admin/tokens`, and `pgokf-web mcp-token` mint
+//! tokens here: the plaintext token is returned once, and only its SHA-256
+//! digest is stored so a token can be named, listed, and revoked but never
+//! read back. `pgokf-mcp` authenticates a request by asking the catalog whose
+//! digest it holds (`pgokf.mcp_token_bearer`), so a token revoked here is
+//! refused there with the next request. The table is `pgokf_writer`'s and is
+//! reached through the identity pool - small, and never behind the human
+//! workflow's minute-long resyncs.
 //!
-//! A token is minted for the tenant this UI serves (its `--tenant`, or none),
-//! and the MCP server admits only tokens minted for the tenant *it* serves:
-//! one process serves one tenant, with tokens of its own. This UI lists and
-//! revokes its own tenant's tokens and no other's, and a name is unique
-//! within a tenant, so two tenants' admins never see or squat each other's.
+//! A token is minted for the tenant this process serves (its `--tenant`, or
+//! none), and the MCP server admits only tokens minted for the tenant *it*
+//! serves: one process serves one tenant, with tokens of its own.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use pgokf_companion::mcp_token::{Role, digest_of, new_token, valid_token_name};
+use serde::{Serialize, Serializer};
 use tokio_postgres::error::SqlState;
 
 use crate::db::{Db, iso, sql_state};
 
-/// One token as the Admin page lists it: everything but the token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct McpToken {
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn serialize_mcp_role<S>(role: &Role, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(role.id())
+}
+
+/// One token as the Admin page and API list it: everything but the secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpToken {
     pub name: String,
+    #[serde(serialize_with = "serialize_mcp_role")]
     pub role: Role,
-    /// The tenant it was minted for, if the UI served one.
+    /// The tenant it was minted for, if the instance served one.
     pub tenant: Option<String>,
     /// The admin's subject, or `cli`.
     pub created_by: String,
@@ -41,12 +48,12 @@ pub(crate) struct McpToken {
 }
 
 /// Where tokens are kept (see the module doc).
-pub(crate) enum McpTokenStore {
+pub enum McpTokenStore {
     /// The catalog, through the identity pool.
     Pg(Db),
     /// In memory, for tests: each token beside its digest, shared so two
-    /// UIs can be put over one store.
-    #[cfg(test)]
+    /// instances can be put over one store.
+    #[cfg(any(test, feature = "test-support"))]
     Memory(std::sync::Arc<Mutex<Vec<(McpToken, String)>>>),
 }
 
@@ -54,21 +61,24 @@ impl std::fmt::Debug for McpTokenStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pg(_) => f.write_str("McpTokenStore::Pg"),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Memory(_) => f.write_str("McpTokenStore::Memory"),
         }
     }
 }
 
 impl McpTokenStore {
-    #[cfg(test)]
-    pub(crate) fn memory() -> Self {
+    /// Create an empty in-memory token store for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn memory() -> Self {
         Self::Memory(std::sync::Arc::new(Mutex::new(Vec::new())))
     }
 
     /// Another handle on the same memory store.
-    #[cfg(test)]
-    fn shared(&self) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn shared(&self) -> Self {
         match self {
             Self::Pg(db) => Self::Pg(db.clone()),
             Self::Memory(tokens) => Self::Memory(std::sync::Arc::clone(tokens)),
@@ -110,7 +120,7 @@ impl McpTokenStore {
                     })
                     .collect()
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Memory(tokens) => Ok(tokens
                 .lock()
                 .expect("tokens lock")
@@ -123,8 +133,7 @@ impl McpTokenStore {
 
     /// Record a token's digest under its tenant and name: the row as the
     /// catalog stamped it, or `None` when the name is taken within the
-    /// tenant. (The digest is unique too, but two random 256-bit values do
-    /// not collide, so a unique violation means the name.)
+    /// tenant.
     async fn insert(&self, token: &McpToken, digest: &str) -> Result<Option<McpToken>> {
         match self {
             Self::Pg(db) => {
@@ -156,7 +165,7 @@ impl McpTokenStore {
                     Err(error) => Err(error.context("recording an MCP token")),
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Memory(tokens) => {
                 let mut tokens = tokens.lock().expect("tokens lock");
                 if tokens
@@ -183,7 +192,7 @@ impl McpTokenStore {
                 .await
                 .context("revoking an MCP token")?
                 > 0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Memory(tokens) => {
                 let mut tokens = tokens.lock().expect("tokens lock");
                 let before = tokens.len();
@@ -197,8 +206,13 @@ impl McpTokenStore {
 
     /// The digest stored under `name` (in any tenant), for tests of what
     /// minting keeps.
-    #[cfg(test)]
-    fn digest_under(&self, name: &str) -> Option<String> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the in-memory test mutex is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn digest_under(&self, name: &str) -> Option<String> {
         match self {
             Self::Pg(_) => None,
             Self::Memory(tokens) => tokens
@@ -213,7 +227,7 @@ impl McpTokenStore {
 
 /// What minting came to.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Minted {
+pub enum Minted {
     /// The token, shown once and never stored, beside what was recorded.
     Token { token: String, record: McpToken },
     /// A token of that name exists; revoke it first, or choose another.
@@ -222,34 +236,34 @@ pub(crate) enum Minted {
     InvalidName(String),
 }
 
-/// Minting and revoking, over the store, for the tenant this UI serves.
+/// Minting and revoking, over the store, for the tenant this instance serves.
 #[derive(Debug)]
-pub(crate) struct McpTokens {
+pub struct McpTokens {
     store: McpTokenStore,
     tenant: Option<String>,
 }
 
 impl McpTokens {
-    pub(crate) fn new(store: McpTokenStore, tenant: Option<String>) -> Self {
+    /// Create a token manager scoped to `tenant`.
+    #[must_use]
+    pub fn new(store: McpTokenStore, tenant: Option<String>) -> Self {
         Self { store, tenant }
     }
 
     /// The tenant every token minted here is for.
-    pub(crate) fn tenant(&self) -> Option<&str> {
+    #[must_use]
+    pub fn tenant(&self) -> Option<&str> {
         self.tenant.as_deref()
     }
 
     /// Mint a token for `name` with `role`, recorded as `by`'s and for this
-    /// UI's tenant. Only the token's digest is stored. The name is checked
-    /// here, before anything is minted, and by the catalog's own constraint
-    /// again. What was recorded comes back beside the token, as the catalog
-    /// stamped it, for the page that shows it.
+    /// instance's tenant. Only the token's digest is stored.
     ///
     /// # Errors
     ///
     /// The random source or the catalog failing - never a refusal, which
     /// is a [`Minted`] variant.
-    pub(crate) async fn mint(&self, name: &str, role: Role, by: &str) -> Result<Minted> {
+    pub async fn mint(&self, name: &str, role: Role, by: &str) -> Result<Minted> {
         if let Err(why) = valid_token_name(name) {
             return Ok(Minted::InvalidName(why.to_string()));
         }
@@ -269,22 +283,22 @@ impl McpTokens {
         )
     }
 
-    /// Every token of this UI's tenant, newest first.
+    /// Every token of this instance's tenant, newest first.
     ///
     /// # Errors
     ///
     /// The catalog cannot be read.
-    pub(crate) async fn list(&self) -> Result<Vec<McpToken>> {
+    pub async fn list(&self) -> Result<Vec<McpToken>> {
         self.store.list(self.tenant()).await
     }
 
-    /// Revoke this UI's tenant's token named `name`: `false` when there is
-    /// none. The MCP server refuses it from the next request on.
+    /// Revoke this instance's tenant's token named `name`: `false` when there
+    /// is none. The MCP server refuses it from the next request on.
     ///
     /// # Errors
     ///
     /// The catalog cannot be written.
-    pub(crate) async fn revoke(&self, name: &str) -> Result<bool> {
+    pub async fn revoke(&self, name: &str) -> Result<bool> {
         self.store.remove(self.tenant(), name).await
     }
 }

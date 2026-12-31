@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Where a bundle's documents live and how a change reaches the catalog.
 //!
-//! Two kinds of bundle can be changed from the UI. A *content* bundle is
-//! held by the catalog itself, so a change is a full-snapshot resync built
-//! from the sources the catalog stored. A *directory* bundle is synced
-//! from a directory the database server reads; when the UI can reach the
-//! same directory (`--bundles-dir`, mounted read-write), a change is
-//! written there, atomically and confined to the bundle, and the bundle
-//! is refreshed, so the directory stays the source of truth and the edit
-//! survives the next sync. A bundle from an object store is changed at its
-//! source, and the UI says so.
+//! Two kinds of bundle can be changed from the UI or service API. A *content*
+//! bundle is held by the catalog itself, so a change is a full-snapshot resync
+//! built from the sources the catalog stored. A *directory* bundle is synced
+//! from a directory the database server reads; when this process can reach the
+//! same directory (`--bundles-dir`, mounted read-write), a change is written
+//! there, atomically and confined to the bundle, and the bundle is refreshed,
+//! so the directory stays the source of truth and the edit survives the next
+//! sync. A bundle from an object store is changed at its source.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -20,7 +19,7 @@ use crate::db::{BundleFile, ContentBundle, Db, SyncOutcome};
 /// Where directory bundles are reachable from this process, and the path
 /// prefix the database uses for the same directory.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Stores {
+pub struct Stores {
     /// The directory bundles live under, as this process sees it.
     pub local_root: Option<PathBuf>,
     /// The same directory as the database server names it (the prefix of
@@ -31,7 +30,8 @@ pub(crate) struct Stores {
 impl Stores {
     /// The local directory of a bundle whose database path is `db_path`,
     /// when the bundle lies under the mapped root.
-    pub(crate) fn local_dir(&self, db_path: &str) -> Option<PathBuf> {
+    #[must_use]
+    pub fn local_dir(&self, db_path: &str) -> Option<PathBuf> {
         let local_root = self.local_root.as_ref()?;
         let db_root = self.db_root.as_deref()?.trim_end_matches('/');
         let rest = db_path
@@ -53,7 +53,7 @@ impl Stores {
 
 /// How one bundle's documents are changed.
 #[derive(Debug, Clone)]
-pub(crate) enum DocumentStore {
+pub enum DocumentStore {
     /// The catalog holds the files: a change is a full-snapshot resync.
     Content(ContentBundle),
     /// The files live in a directory this process can write: a change is
@@ -64,13 +64,15 @@ pub(crate) enum DocumentStore {
 impl DocumentStore {
     /// Whether the change goes through the catalog's stored sources (and
     /// so needs `store_source` on).
-    pub(crate) fn rebuilds_from_catalog(&self) -> bool {
+    #[must_use]
+    pub fn rebuilds_from_catalog(&self) -> bool {
         matches!(self, DocumentStore::Content(_))
     }
 
     /// The name `register_bundle_content` keys this bundle on, when it is a
     /// content bundle: what every writer of it locks on.
-    pub(crate) fn content_name(&self) -> Option<&str> {
+    #[must_use]
+    pub fn content_name(&self) -> Option<&str> {
         match self {
             DocumentStore::Content(bundle) => Some(&bundle.name),
             DocumentStore::Directory { .. } => None,
@@ -78,7 +80,8 @@ impl DocumentStore {
     }
 
     /// The bundle this store writes into.
-    pub(crate) const fn bundle_id(&self) -> i64 {
+    #[must_use]
+    pub const fn bundle_id(&self) -> i64 {
         match self {
             DocumentStore::Content(bundle) => bundle.id,
             DocumentStore::Directory { bundle_id, .. } => *bundle_id,
@@ -88,7 +91,11 @@ impl DocumentStore {
     /// The document's bytes as the store holds them, when it holds them
     /// itself (a directory); `None` for a content bundle, whose source the
     /// catalog returns with the concept.
-    pub(crate) fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` escapes the bundle directory or cannot be read.
+    pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
         match self {
             DocumentStore::Content(_) => Ok(None),
             DocumentStore::Directory { root, .. } => {
@@ -108,7 +115,7 @@ impl DocumentStore {
     /// # Errors
     ///
     /// A catalog failure, or a path that escapes the bundle directory.
-    pub(crate) async fn holds(&self, writer: &Db, path: &str) -> Result<bool> {
+    pub async fn holds(&self, writer: &Db, path: &str) -> Result<bool> {
         match self {
             DocumentStore::Content(bundle) => Ok(writer
                 .bundle_files(bundle.id)
@@ -122,7 +129,12 @@ impl DocumentStore {
     }
 
     /// Apply a change: some files replaced or added, some removed.
-    pub(crate) async fn apply(
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on tenant/name mismatch, confined filesystem failure,
+    /// or database resync/refresh failure.
+    pub async fn apply(
         &self,
         writer: &Db,
         changes: Vec<BundleFile>,
@@ -185,7 +197,12 @@ impl DocumentStore {
 /// `.git`, and a symbolic link anywhere along the way (a link could point
 /// outside). A harmless `.` segment is dropped, as `Path::components`
 /// does; other hidden directories (`.github/skills`) are ordinary.
-pub(crate) fn confined(root: &Path, path: &str) -> Result<PathBuf> {
+///
+/// # Errors
+///
+/// Returns an error if `path` is empty, escapes `root`, traverses `.git`,
+/// or passes through a symbolic link.
+pub fn confined(root: &Path, path: &str) -> Result<PathBuf> {
     let relative = Path::new(path);
     if relative.as_os_str().is_empty() {
         bail!("an empty path");
@@ -213,7 +230,12 @@ pub(crate) fn confined(root: &Path, path: &str) -> Result<PathBuf> {
 /// Write a file inside the bundle: directories are created as needed,
 /// the bytes go to a temporary file beside the target, and a rename makes
 /// the change visible whole, never half-written.
-pub(crate) fn write_confined(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if `path` is not confined to `root` or if any filesystem
+/// operation fails.
+pub fn write_confined(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     let file = confined(root, path)?;
     let parent = file
         .parent()
@@ -266,7 +288,12 @@ fn random_suffix() -> Result<String> {
 }
 
 /// Remove a file inside the bundle; a file already gone is not an error.
-pub(crate) fn remove_confined(root: &Path, path: &str) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if `path` is not confined to `root` or if removal fails
+/// for a reason other than `NotFound`.
+pub fn remove_confined(root: &Path, path: &str) -> Result<()> {
     let file = confined(root, path)?;
     match std::fs::remove_file(&file) {
         Ok(()) => Ok(()),

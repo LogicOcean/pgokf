@@ -152,6 +152,18 @@ pub(crate) struct Cli {
     #[arg(long, env = "OKF_WEB_COOKIE_SECURE", default_value_t = false)]
     pub cookie_secure: bool,
 
+    /// Optional static bearer token (at least 32 bytes) authenticating trusted
+    /// service-to-service clients strictly on `/api/v1/*` with optional
+    /// delegated `X-Pgokf-Actor` and `X-Pgokf-Role` headers. Unset, service
+    /// bearer auth is disabled (fail-closed).
+    #[arg(long, env = "OKF_WEB_SERVICE_TOKEN", hide_env_values = true)]
+    pub service_token: Option<String>,
+
+    /// Maximum role a request authenticated via `--service-token` may claim
+    /// via `X-Pgokf-Role` (viewer, uploader, editor, approver, or admin).
+    #[arg(long, env = "OKF_WEB_SERVICE_TOKEN_MAX_ROLE", default_value = "admin")]
+    pub service_token_max_role: String,
+
     /// Socket address to listen on.
     #[arg(long, env = "OKF_WEB_BIND", default_value = "127.0.0.1:8080")]
     pub bind: SocketAddr,
@@ -351,6 +363,7 @@ impl Cli {
         self.auth_name_header = pgokf_companion::cli::non_empty(self.auth_name_header);
         self.auth_groups_header = pgokf_companion::cli::non_empty(self.auth_groups_header);
         self.session_secret = pgokf_companion::cli::non_empty(self.session_secret);
+        self.service_token = pgokf_companion::cli::non_empty(self.service_token);
         self.oidc_issuer = pgokf_companion::cli::non_empty(self.oidc_issuer);
         self.oidc_client_id = pgokf_companion::cli::non_empty(self.oidc_client_id);
         self.oidc_client_secret = pgokf_companion::cli::non_empty(self.oidc_client_secret);
@@ -437,6 +450,7 @@ impl Cli {
         if let Some(label) = self.portal_label.as_deref() {
             validate_portal_label(label)?;
         }
+        self.validate_service_token()?;
         match self.auth.trim() {
             "none" => {}
             "header" => {
@@ -481,6 +495,25 @@ impl Cli {
                 }
             }
             other => bail!("--auth must be none, oidc, header, or users (not {other:?})"),
+        }
+        Ok(())
+    }
+
+    fn validate_service_token(&self) -> Result<()> {
+        if crate::auth::Role::parse(&self.service_token_max_role).is_none() {
+            bail!(
+                "--service-token-max-role must be viewer, uploader, editor, approver, or admin \
+                 (not {:?})",
+                self.service_token_max_role
+            );
+        }
+        if let Some(token) = self.service_token.as_deref()
+            && token.len() < crate::auth::MIN_SERVICE_TOKEN_BYTES
+        {
+            bail!(
+                "--service-token (OKF_WEB_SERVICE_TOKEN) must be at least {} bytes",
+                crate::auth::MIN_SERVICE_TOKEN_BYTES
+            );
         }
         Ok(())
     }
@@ -811,5 +844,31 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn service_token_requires_at_least_32_bytes_and_valid_max_role() {
+        // Empty string normalizes to None (disabled / fail-closed).
+        let empty = parse(&["--service-token", ""]).normalized();
+        assert_eq!(empty.service_token, None);
+        assert!(empty.validate().is_ok());
+
+        // Short token (< 32 bytes) is rejected at startup.
+        let short = parse(&["--service-token", "too-short-token-31-bytes-123456"]).normalized();
+        assert!(short.validate().is_err());
+
+        // 32-byte token + valid max role succeeds.
+        let ok = parse(&[
+            "--service-token",
+            "0123456789abcdef0123456789abcdef",
+            "--service-token-max-role",
+            "approver",
+        ])
+        .normalized();
+        assert!(ok.validate().is_ok());
+
+        // Unknown max role fails validation.
+        let bad_role = parse(&["--service-token-max-role", "superuser"]).normalized();
+        assert!(bad_role.validate().is_err());
     }
 }

@@ -22,7 +22,6 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pgokf_companion::embeddings::EmbeddingsClient;
 use pgokf_companion::mcp_token::{Role as McpRole, valid_token_name};
 use pgokf_workspace::{
     BuildOptions, Component, ConceptRecord, ConceptRef, CustomHarness, Profile, Selection, Shape,
@@ -32,7 +31,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use tower::limit::ConcurrencyLimitLayer;
 
-use crate::auth::{Admission, Authenticator, Mode, Principal, Role, Session, cookie_header};
+use crate::CatalogService;
+use crate::auth::{
+    Admission, Authenticator, BearerHeader, Mode, Principal, Role, ServiceTokenAuth,
+    ServiceTokenError, Session, bearer_token, cookie_header,
+};
 use crate::db::{
     AdminBundle, BundleFile, BundleInfo, BundleLogEntry, BundleStat, ConceptDetail, ConceptSummary,
     Cursor, Db, DuplicateGroup, EdgeSource, Facet, Failure, Graph, Hit, Link, Neighbor,
@@ -41,7 +44,7 @@ use crate::db::{
 };
 use crate::graph::{GraphEdge, GraphNode};
 use crate::links::Resolver;
-use crate::mcp_tokens::{McpToken, McpTokens, Minted};
+use crate::mcp_tokens::{McpToken, Minted};
 use crate::oidc::OidcAuth;
 use crate::producer::{CredentialInfo, ProducerError, RegistrationReceipt};
 use crate::provider::{ProviderDraft, SecretChange};
@@ -55,54 +58,34 @@ use pgokf_workspace::drop_packaged_resources;
 
 /// Shared application state.
 pub(crate) struct App {
-    pub db: Db,
-    /// The writer connection the human workflow uses; `None` keeps the UI
-    /// read-only.
-    pub writer: Option<Db>,
-    /// The MCP bearer tokens, minted and revoked on the Admin page; `None`
-    /// without a writer connection, since they live in the catalog.
-    pub mcp_tokens: Option<McpTokens>,
+    /// Headless catalog application service shared by HTML/htmx pages and `/api/v1/*`.
+    pub service: Arc<CatalogService>,
     pub auth: Authenticator,
+    /// Optional fail-closed service bearer token verifier scoped strictly to `/api/v1/*`.
+    pub service_token: Option<ServiceTokenAuth>,
     /// Reverse proxies whose `X-Forwarded-For` is believed, so the sign-in
     /// throttle keys on the real client behind them and not on the one proxy
     /// every request arrives from.
     pub trusted_proxies: crate::auth::TrustedProxies,
-    /// Bundle rebuilds run one at a time: a content resync is a full
-    /// snapshot, so two interleaved ones could lose each other's change.
-    pub rebuilds: tokio::sync::Mutex<()>,
-    /// Plugin builds run a few at a time: each holds a pooled reader for
-    /// its whole run, so unbounded they take every connection and the rest
-    /// of the site answers "the catalog is busy".
-    pub builds: tokio::sync::Semaphore,
-    /// Where directory bundles are reachable from this process, if at all.
-    pub stores: crate::store::Stores,
-    pub embedder: Option<EmbeddingsClient>,
-    /// On-demand trigger for the update-driven embedding reconciler when
-    /// `OKF_EMBED_LISTEN_CHANNEL` is configured; `None` when disabled.
-    pub embed_sync_trigger: Option<Arc<tokio::sync::Notify>>,
-    /// The repository-registry producer's admin API client, for the
-    /// Registry tab's credential controls; `None` when no producer admin
-    /// URL/token pair is configured. Holds the static admin bearer token -
-    /// server-side only, never rendered.
-    pub producer: Option<crate::producer::ProducerAdmin>,
-    pub catalog_name: String,
     /// Optional parent-portal return link rendered in the top bar.
     pub portal_url: Option<String>,
     /// Label rendered for [`Self::portal_url`] (defaults to `Back`).
     pub portal_label: String,
-    pub tenant: Option<String>,
-    /// The library version seen at startup, for the footer.
-    pub version: String,
-    /// Test seam: the fixed answer of the registry tenant-visibility probe
-    /// ([`Db::registry_repository_visible`]). `None` - always in production -
-    /// asks the database.
-    #[cfg(test)]
-    pub registry_visible: Option<bool>,
-    /// Test seam: registry rows served instead of the database read
-    /// ([`Db::registry_repositories`]). `None` - always in production -
-    /// asks the database.
-    #[cfg(test)]
-    pub registry_rows: Option<Vec<RegistryRepository>>,
+}
+
+impl std::ops::Deref for App {
+    type Target = CatalogService;
+
+    fn deref(&self) -> &Self::Target {
+        &self.service
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::get_mut(&mut self.service).expect("unique CatalogService in tests")
+    }
 }
 
 type Shared = Arc<App>;
@@ -119,11 +102,6 @@ const TREE_CAP: i64 = 5000;
 /// Requests handled at once; the rest queue (and time out) rather than
 /// piling onto the connection pool.
 const MAX_IN_FLIGHT: usize = 64;
-/// Plugin builds allowed to run at once. Each holds a pooled reader
-/// connection for its whole run - the selection, up to 500 audited source
-/// reads, and an in-memory deflate - so unbounded, a handful of them take
-/// every connection and the rest of the site answers "the catalog is busy".
-pub(crate) const MAX_PLUGIN_BUILDS: usize = 2;
 
 /// Build the router.
 pub(crate) fn router(app: Shared) -> Router {
@@ -135,6 +113,7 @@ pub(crate) fn router(app: Shared) -> Router {
         .route("/concepts/{bundle_id}/{*concept_id}", get(api_concept))
         .route("/graph", get(api_catalog_graph))
         .route("/graph/{bundle_id}/{*concept_id}", get(api_graph))
+        .nest("/v1", crate::api_v1::router())
         .fallback(not_found);
     // Layers wrap inside-out: the concurrency limit sits inside the request
     // timeout so time spent waiting for a slot counts against the bound,
@@ -203,6 +182,11 @@ pub(crate) fn router(app: Shared) -> Router {
         .route("/static/{file}", get(static_asset))
         .nest("/api", api)
         .fallback(not_found)
+        // `same_origin_writes` sits strictly INSIDE `authenticate` so browser
+        // cookie/OIDC sessions ALWAYS enforce CSRF (and get JSON 403 on `/api/*`
+        // via `shape_errors`), while CSRF is bypassed ONLY after cryptographic
+        // verification of a service bearer token (`Session.via_service_token`).
+        .layer(middleware::from_fn(same_origin_writes))
         .layer(middleware::from_fn_with_state(app.clone(), authenticate))
         .layer(ConcurrencyLimitLayer::new(MAX_IN_FLIGHT))
         // Unauthenticated lightweight liveness/readiness probe for load
@@ -212,7 +196,6 @@ pub(crate) fn router(app: Shared) -> Router {
         .route("/healthz", get(healthz))
         .layer(middleware::from_fn(request_timeout))
         .layer(middleware::from_fn(shape_errors))
-        .layer(middleware::from_fn(same_origin_writes))
         // Outermost, because a layer wraps everything added before it: the
         // 401s, the cross-site refusal and the sign-in redirect are answers
         // this server gives too, and they carry the same headers as a page.
@@ -224,8 +207,6 @@ pub(crate) fn router(app: Shared) -> Router {
 const UPLOAD_LIMIT: usize = 32 * 1024 * 1024;
 /// The most documents one upload may carry.
 const MAX_UPLOAD_FILES: usize = 200;
-/// The most items the review queue lists.
-const REVIEW_LIMIT: i64 = 500;
 
 // ---------------------------------------------------------------------------
 // Middleware
@@ -267,6 +248,17 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
+fn is_api_v1(path: &str) -> bool {
+    path == "/api/v1" || path.starts_with("/api/v1/")
+}
+
+fn json_error_response(status: StatusCode, message: &str) -> Response {
+    let body = serde_json::json!({
+        "error": { "status": status.as_u16(), "message": message }
+    });
+    (status, Json(body)).into_response()
+}
+
 /// Resolve who is asking and attach the [`Session`] to the request. Once
 /// people are identified at all (any mode but `none`), a request from
 /// nobody reaches nothing but the login page, the static assets, and the
@@ -277,6 +269,49 @@ async fn authenticate(State(app): State<Shared>, mut request: Request, next: Nex
     // store; everything else is resolved, and a store that cannot answer is
     // an honest 503 - not a request quietly treated as anonymous.
     let path = request.uri().path().to_owned();
+    let mode = app.auth.mode();
+
+    // Service bearer token authentication is scoped STRICTLY to `/api/v1` and
+    // `/api/v1/*` and always fails closed: duplicate/malformed Authorization
+    // headers or invalid/unconfigured Bearer tokens return JSON 401 and NEVER
+    // fall back to `Mode::None` or cookies.
+    if is_api_v1(&path) {
+        match bearer_token(request.headers()) {
+            BearerHeader::Absent => {}
+            BearerHeader::Malformed => {
+                return json_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid or duplicate Authorization header.",
+                );
+            }
+            BearerHeader::Token(token) => {
+                let Some(verifier) = app.service_token.as_ref() else {
+                    return json_error_response(
+                        StatusCode::UNAUTHORIZED,
+                        "Service token authentication is not enabled.",
+                    );
+                };
+                return match verifier.authenticate(token, request.headers()) {
+                    Ok(principal) => {
+                        request.extensions_mut().insert(Session {
+                            principal: Some(principal),
+                            mode,
+                            peer,
+                            via_service_token: true,
+                        });
+                        next.run(request).await
+                    }
+                    Err(ServiceTokenError::Unauthorized(msg)) => {
+                        json_error_response(StatusCode::UNAUTHORIZED, msg)
+                    }
+                    Err(ServiceTokenError::BadRequest(msg)) => {
+                        json_error_response(StatusCode::BAD_REQUEST, msg)
+                    }
+                };
+            }
+        }
+    }
+
     let principal = if path.starts_with("/static/") || path == "/healthz" {
         None
     } else {
@@ -293,14 +328,10 @@ async fn authenticate(State(app): State<Shared>, mut request: Request, next: Nex
             Err(error) => return identity_unavailable(error, &path),
         }
     };
-    let mode = app.auth.mode();
     if mode != Mode::None && principal.is_none() && !open_to_anyone(request.uri().path()) {
         let path = request.uri().path();
         if path == "/api" || path.starts_with("/api/") {
-            let body = serde_json::json!({
-                "error": { "status": 401, "message": "Sign in required." }
-            });
-            return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+            return json_error_response(StatusCode::UNAUTHORIZED, "Sign in required.");
         }
         let next = request.uri().path_and_query().map_or("/", |pq| pq.as_str());
         return if mode.is_local_session() {
@@ -316,6 +347,7 @@ async fn authenticate(State(app): State<Shared>, mut request: Request, next: Nex
         principal,
         mode,
         peer,
+        via_service_token: false,
     });
     next.run(request).await
 }
@@ -346,7 +378,16 @@ fn open_to_anyone(path: &str) -> bool {
 
 /// Refuse state-changing requests that a browser sends from another site:
 /// the session cookie is `SameSite=Lax`, and this is the second lock.
+/// Skipped ONLY after cryptographic verification of a service bearer token
+/// (`Session.via_service_token == true`).
 async fn same_origin_writes(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<Session>()
+        .is_some_and(|session| session.via_service_token)
+    {
+        return next.run(request).await;
+    }
     let mutating = matches!(
         *request.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -552,6 +593,14 @@ impl AppError {
 
     fn message(&self) -> &str {
         &self.message
+    }
+}
+
+impl From<pgokf_service::ServiceError> for AppError {
+    fn from(error: pgokf_service::ServiceError) -> Self {
+        let status =
+            StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self::with(status, error.message())
     }
 }
 
@@ -2483,34 +2532,20 @@ async fn bundle_names(app: &App) -> Result<BTreeMap<i64, String>, AppError> {
 }
 
 async fn dashboard(State(app): State<Shared>, session: Session) -> PageResult {
-    let (version, sql_version) = app.db.versions().await?;
-    let health = HealthView::from_json(&app.db.health().await?, version, sql_version);
-    let index = IndexView::from_json(&app.db.index_status().await?);
-    let stats = app.db.catalog_stats().await?;
-    let sync_log = app.db.sync_log(None, 10).await?;
+    let report = app.service.overview().await?;
+    let health = HealthView::from_json(&report.health, report.version, report.sql_version);
+    let index = IndexView::from_json(&report.index_status);
     html(&DashboardPage {
         shell: Shell::new(&app, &session, "Overview", "home"),
         health,
         index,
-        stats,
-        sync_log,
+        stats: report.stats,
+        sync_log: report.sync_log,
     })
 }
 
-/// Expand the search's selected type group into the exact types the data
-/// layer filters by. The expansion reads the catalog's complete visible
-/// type inventory (in the chosen bundle's scope), so it matches what the
-/// grouped select offered and no type beyond the display facets' cap is
-/// lost; a group with no observed members leaves `concept_types` empty
-/// with `type_group` set, which the data layer reads as "matches nothing",
-/// never as "no filter".
 async fn resolve_type_group(app: &App, query: &mut SearchQuery) -> Result<(), AppError> {
-    let Some(slug) = query.type_group.clone() else {
-        return Ok(());
-    };
-    let observed = app.db.catalog_types(query.bundle_id).await?;
-    query.concept_types = type_groups::expand_group(&slug, &observed).unwrap_or_default();
-    Ok(())
+    Ok(app.service.resolve_type_group(query).await?)
 }
 
 /// The hits for a query, or its filter-only browse, with paging state.
@@ -2808,7 +2843,7 @@ async fn search_results(
 }
 
 async fn bundles_page(State(app): State<Shared>, session: Session) -> PageResult {
-    let stats = app.db.catalog_stats().await?;
+    let stats = app.service.bundles().await?;
     html(&BundlesPage {
         shell: Shell::new(&app, &session, "Bundles", "bundles"),
         stats,
@@ -2833,41 +2868,27 @@ async fn bundle_page(
     Path(id): Path<i64>,
     Query(params): Query<BundleParams>,
 ) -> PageResult {
-    let bundle = app
-        .db
-        .bundle(id)
-        .await?
-        .ok_or_else(|| AppError::not_found("This bundle"))?;
     let after = non_empty(&params.after);
-    let limit = i64::try_from(BUNDLE_PAGE).unwrap_or(i64::MAX);
-    let mut concepts = app
-        .db
-        .bundle_concepts(id, after.as_deref(), limit + 1)
+    let detail = app
+        .service
+        .bundle_detail(id, after.as_deref(), BUNDLE_PAGE)
         .await?;
-    let has_more = concepts.len() > BUNDLE_PAGE;
-    concepts.truncate(BUNDLE_PAGE);
-    let next_url = has_more
-        .then(|| {
-            concepts
-                .last()
-                .map(|c| format!("/bundles/{id}?after={}", filters::percent_encode(&c.path)))
-        })
-        .flatten();
-    let shown = concepts.len();
-    let sync_log = app.db.sync_log(Some(id), 20).await?;
-    let bundle_log = app.db.bundle_log(id, 50).await?;
-    let title = bundle.name.clone();
+    let next_url = detail
+        .next_after
+        .as_deref()
+        .map(|path| format!("/bundles/{id}?after={}", filters::percent_encode(path)));
+    let title = detail.bundle.name.clone();
     html(&BundlePage {
         shell: Shell::new(&app, &session, &title, "bundles"),
-        bundle,
+        bundle: detail.bundle,
         notice: non_empty(&params.notice),
-        concepts,
-        page_size: BUNDLE_PAGE,
-        shown,
+        concepts: detail.concepts,
+        page_size: detail.page_size,
+        shown: detail.shown,
         next_url,
-        continued: after.is_some(),
-        sync_log,
-        bundle_log,
+        continued: detail.continued,
+        sync_log: detail.sync_log,
+        bundle_log: detail.activity_log,
     })
 }
 
@@ -3184,14 +3205,14 @@ fn neighbor_graph(seed: &ConceptDetail, neighbors: &[Neighbor]) -> String {
 
 /// `Content-Disposition` for a download named after the concept: an ASCII
 /// fallback plus the RFC 5987 `filename*` form for anything else.
-fn content_disposition(concept_id: &str) -> String {
+pub(crate) fn content_disposition(concept_id: &str) -> String {
     attachment_disposition(&format!("{}.md", file_name_of(concept_id)))
 }
 
 /// A package file keeps its own name: resource ids carry their extension,
 /// and a manifest is `SKILL.md` (by its class, not its name, so a resource
 /// that happens to be called `SKILL` keeps that name).
-fn resource_disposition(concept_id: &str, is_manifest: bool) -> String {
+pub(crate) fn resource_disposition(concept_id: &str, is_manifest: bool) -> String {
     if is_manifest {
         attachment_disposition("SKILL.md")
     } else {
@@ -3227,15 +3248,7 @@ async fn concept_source(
     State(app): State<Shared>,
     Path((bundle_id, concept_id)): Path<(i64, String)>,
 ) -> PageResult {
-    let bytes = match app.db.source_bytes(bundle_id, &concept_id).await {
-        Ok(bytes) => bytes,
-        // The extension raises invalid_parameter_value for a concept that
-        // is missing, hidden, or stored without source.
-        Err(error) if crate::db::classify(&error) == Failure::InvalidInput => {
-            return Err(AppError::not_found("The stored source of this concept"));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let bytes = app.service.concept_source(bundle_id, &concept_id).await?;
     Ok((
         [
             (
@@ -3254,21 +3267,18 @@ async fn concept_source(
 }
 
 async fn status_page(State(app): State<Shared>, session: Session) -> PageResult {
-    let (version, sql_version) = app.db.versions().await?;
-    let health = HealthView::from_json(&app.db.health().await?, version, sql_version);
-    let index = IndexView::from_json(&app.db.index_status().await?);
-    let config_json = serde_json::to_string_pretty(&app.db.config().await?).unwrap_or_default();
-    let stale = app.db.stale().await?;
-    let duplicates = app.db.duplicates().await?;
-    let sync_log = app.db.sync_log(None, 50).await?;
+    let report = app.service.status().await?;
+    let health = HealthView::from_json(&report.health, report.version, report.sql_version);
+    let index = IndexView::from_json(&report.index_status);
+    let config_json = serde_json::to_string_pretty(&report.config).unwrap_or_default();
     html(&StatusPage {
         shell: Shell::new(&app, &session, "Operations", "status"),
         health,
         index,
         config_json,
-        stale,
-        duplicates,
-        sync_log,
+        stale: report.stale,
+        duplicates: report.duplicates,
+        sync_log: report.sync_log,
     })
 }
 
@@ -4366,41 +4376,25 @@ async fn edit_check(
     require(&app, &session, Role::Editor, "/")?;
     let path = format!("{concept_id}.md");
     let _ = bundle_id;
-    let checked = Document::parse(&form.content.replace("\r\n", "\n"))
-        .and_then(|document| document.validate(&path).map(|()| document));
-    let partial = match checked {
-        Ok(document) => EditCheckPartial {
-            error: None,
-            concept_type: document.text("type").map(str::to_owned),
-            title: document.text("title").unwrap_or("(untitled)").to_owned(),
-            description: document.text("description").map(str::to_owned),
-            body_html: markdown::render(&document.body),
-        },
-        Err(problem) => EditCheckPartial {
-            error: Some(problem),
-            concept_type: None,
-            title: String::new(),
-            description: None,
-            body_html: String::new(),
-        },
+    let checked = pgokf_service::service::workflow::check_document(&path, &form.content);
+    let partial = EditCheckPartial {
+        error: checked.error,
+        concept_type: checked.concept_type,
+        title: checked.title.unwrap_or_default(),
+        description: checked.description,
+        body_html: checked.body_html,
     };
     html(&partial)
 }
 
 async fn review_page(State(app): State<Shared>, session: Session) -> PageResult {
-    let access = require(&app, &session, Role::Approver, "/review")?;
-    let error = ensure_sources(access.writer)
-        .await
-        .err()
-        .map(|e| e.message().to_owned());
-    let mut items = app.db.review_queue(REVIEW_LIMIT + 1).await?;
-    let truncated = i64::try_from(items.len()).unwrap_or(i64::MAX) > REVIEW_LIMIT;
-    items.truncate(usize::try_from(REVIEW_LIMIT).unwrap_or(usize::MAX));
+    let _access = require(&app, &session, Role::Approver, "/review")?;
+    let report = app.service.review_queue().await?;
     html(&ReviewPage {
         shell: Shell::new(&app, &session, "Review queue", "review"),
-        items,
-        truncated,
-        error,
+        items: report.items,
+        truncated: report.truncated,
+        error: report.sources_warning,
     })
 }
 
@@ -4422,83 +4416,24 @@ async fn concept_review(
 ) -> PageResult {
     let concept_url = concept_href(bundle_id, &concept_id);
     let access = require(&app, &session, Role::Approver, &concept_url)?;
-    let initial_store = open_store(&app, bundle_id)
-        .await?
-        .map_err(AppError::bad_request)?;
-    ensure_store_sources(&initial_store, access.writer).await?;
-    let actor = access.who.actor();
+    let decision = pgokf_service::service::workflow::ReviewDecision::parse(&form.decision)
+        .ok_or_else(|| AppError::bad_request("Choose approve or send back."))?;
     let note = non_empty(&form.note);
     let expected_hash = non_empty(&form.expected_hash);
-
-    // Serialize read-check-modify-write under the bundle lock so an edit cannot
-    // race between what the reviewer inspected and the verification recorded.
-    let _one_at_a_time = app.rebuilds.lock().await;
-    let across_writers = match initial_store.content_name() {
-        Some(name) => Some(access.writer.lock_content_bundle(name).await?),
-        None => None,
-    };
-    let result = async {
-        let (store, concept, current) = editable_document(&app, bundle_id, &concept_id).await?;
-        ensure_not_skill_package_path(access.writer, bundle_id, &concept.path).await?;
-        if let Some(expected) = expected_hash.as_deref()
-            && expected != concept.file_hash
-        {
-            return Err(AppError::with(
-                StatusCode::CONFLICT,
-                "This document changed while you were reviewing it; reload the page and review \
-                 the latest version.",
-            ));
-        }
-        let mut document = Document::parse(&current).map_err(|e| {
-            AppError::bad_request(format!("The stored document does not parse: {e}"))
-        })?;
-        let outcome = match form.decision.as_str() {
-            "approve" => {
-                // Four-eyes separation: the person who authored or last edited
-                // a document cannot self-approve it to `human-reviewed`.
-                if document.actor_of("generated").as_deref() == Some(actor.as_str()) {
-                    return Err(AppError::forbidden_message(
-                        "You cannot approve a document you authored or last edited; ask another \
-                         approver to review it.",
-                    ));
-                }
-                document.record_verification(&actor, &now_iso(), note.as_deref());
-                "Approved: the document is now human-reviewed."
-            }
-            "send-back" => {
-                document.send_back(&actor, &now_iso(), note.as_deref());
-                "Sent back: the document is a draft again."
-            }
-            _ => return Err(AppError::bad_request("Choose approve or send back.")),
-        };
-        document.validate(&concept.path).map_err(|e| {
-            AppError::bad_request(format!("The reviewed document would not parse: {e}"))
-        })?;
-        store
-            .apply(
-                access.writer,
-                vec![BundleFile {
-                    path: concept.path.clone(),
-                    bytes: document.render().into_bytes(),
-                }],
-                &[],
-            )
-            .await
-            .map_err(AppError::from)?;
-        Ok((concept.path, outcome))
-    }
-    .await;
-    if let Some(lock) = across_writers {
-        lock.release().await;
-    }
-    let (path, outcome) = result?;
-    eprintln!(
-        "pgokf-web: {actor} reviewed {bundle_id}:{path} ({})",
-        form.decision
-    );
+    let outcome = app
+        .service
+        .review_concept(
+            &access.who,
+            bundle_id,
+            &concept_id,
+            decision,
+            note.as_deref(),
+            expected_hash.as_deref(),
+        )
+        .await?;
     Ok(redirect(&format!(
         "{concept_url}?notice={}",
-        filters::percent_encode(outcome)
+        filters::percent_encode(&outcome.message)
     )))
 }
 
@@ -5413,19 +5348,7 @@ async fn admin_tokens_page(
 
 // ---- Bundles and settings -------------------------------------------------
 
-/// The refresh cadence select's scheduled choices: `(value, label, cron)`.
-/// `off` and `custom` are handled by the form logic and carry no schedule.
-const CADENCE_PRESETS: &[(&str, &str, &str)] = &[
-    ("15min", "every 15 minutes", "*/15 * * * *"),
-    ("hourly", "hourly", "0 * * * *"),
-    ("6h", "every 6 hours", "0 */6 * * *"),
-    ("daily", "daily", "0 3 * * *"),
-];
-
-/// The longest accepted schedule text, mirroring the extension's bound
-/// (`crates/extension/src/catalog/schedule.rs`), so a value that would be
-/// refused there never reaches the database.
-const MAX_SCHEDULE_LEN: usize = 128;
+use pgokf_service::service::admin::CADENCE_PRESETS;
 
 /// How one scheduled refresh reads on the admin page. A preset's own cron
 /// expression humanizes to the preset's label; anything else (set by hand
@@ -5458,144 +5381,14 @@ fn cadence_view(schedule: Option<&str>) -> CadenceView {
 /// text. An unknown select value or a malformed custom schedule is refused
 /// here, before any statement runs.
 fn resolve_cadence(cadence: &str, custom: &str) -> Result<Option<String>, AppError> {
-    match cadence.trim() {
-        "" | "off" => Ok(None),
-        "custom" => validate_cron_schedule(custom).map(Some),
-        value => CADENCE_PRESETS
-            .iter()
-            .find(|(v, _, _)| *v == value)
-            .map(|(_, _, cron)| Some((*cron).to_owned()))
-            .ok_or_else(|| AppError::bad_request("Choose a refresh cadence from the list.")),
-    }
+    Ok(pgokf_service::service::admin::resolve_cadence(
+        cadence, custom,
+    )?)
 }
 
-/// Validate the custom schedule of the cadence form and normalize it to
-/// what is sent to `pg_cron`: non-empty, within the extension's length
-/// bound, NUL-free, and either a 5-field cron expression or an explicitly
-/// supported interval phrase. Supported phrases translate BEFORE they
-/// reach the scheduler: `1-59 seconds` passes through as `pg_cron`'s own
-/// interval syntax (the only interval its parser accepts), while minute
-/// and hour phrases become the equivalent 5-field cron expression
-/// (`30 minutes` -> `*/30 * * * *`, `1 hour` -> `0 * * * *`). Anything
-/// `pg_cron` could not schedule as entered (`60 seconds`, `90 minutes`) is
-/// refused here; this is the pre-flight screen, and a schedule that passes
-/// here but not `pg_cron`'s parser comes back from the database as a form
-/// error the same way.
+#[cfg(test)]
 fn validate_cron_schedule(raw: &str) -> Result<String, AppError> {
-    let schedule = raw.trim();
-    let bad = |why: String| {
-        AppError::bad_request(format!(
-            "The custom schedule is not one pg_cron accepts: {why}. Give five cron fields \
-             (e.g. */30 * * * *) or an interval: 1-59 seconds, 1-59 minutes, or a number of \
-             hours that divides the day."
-        ))
-    };
-    if schedule.is_empty() {
-        return Err(bad("it is empty".to_owned()));
-    }
-    if schedule.len() > MAX_SCHEDULE_LEN {
-        return Err(bad(format!("it is longer than {MAX_SCHEDULE_LEN} bytes")));
-    }
-    if schedule.contains('\0') {
-        return Err(bad("it contains a NUL byte".to_owned()));
-    }
-    match interval_phrase(schedule) {
-        Some(Ok(translated)) => Ok(translated),
-        Some(Err(why)) => Err(bad(why)),
-        None if valid_cron_expression(schedule) => Ok(schedule.to_owned()),
-        None => Err(bad(
-            "give five fields (minute hour day-of-month month day-of-week)".to_owned(),
-        )),
-    }
-}
-
-/// A `<count> <unit>` interval phrase, when the input has that shape.
-/// `Some(Ok(_))` is the schedule to hand to `pg_cron`: a 1-59 second
-/// phrase passes through as `pg_cron`'s own interval syntax; a minute
-/// phrase (1-59) becomes `*/n * * * *`; an hour phrase that divides the
-/// day (1, 2, 3, 4, 6, 8, 12, 24) becomes `0 */n * * *` (with `1 hour` ->
-/// `0 * * * *` and `24 hours` -> `0 0 * * *`). `Some(Err(_))` refuses a
-/// phrase-shaped input the scheduler could not honor as entered - above
-/// all `60 seconds`, which `pg_cron`'s interval parser (1-59 seconds only)
-/// rejects. `None` means the input is not phrase-shaped at all and the
-/// cron parser decides.
-fn interval_phrase(schedule: &str) -> Option<Result<String, String>> {
-    let words: Vec<&str> = schedule.split_whitespace().collect();
-    let [count, unit] = words.as_slice() else {
-        return None;
-    };
-    let unit = unit.to_ascii_lowercase();
-    let kind = match unit.as_str() {
-        "second" | "seconds" => "second",
-        "minute" | "minutes" => "minute",
-        "hour" | "hours" => "hour",
-        _ => return None,
-    };
-    let Ok(n) = count.parse::<u64>() else {
-        return Some(Err(format!("{count:?} is not a count")));
-    };
-    if n == 0 {
-        return Some(Err("the count must be positive".to_owned()));
-    }
-    Some(match kind {
-        "second" if n <= 59 => Ok(format!("{n} seconds")),
-        "second" => Err(format!(
-            "pg_cron's interval syntax accepts only 1-59 seconds, not {n}"
-        )),
-        "minute" if n <= 59 => Ok(format!("*/{n} * * * *")),
-        "minute" => Err(format!(
-            "{n} minutes does not map onto a minute field; give five cron fields"
-        )),
-        "hour" if n == 1 => Ok("0 * * * *".to_owned()),
-        "hour" if n == 24 => Ok("0 0 * * *".to_owned()),
-        "hour" if 24 % n == 0 => Ok(format!("0 */{n} * * *")),
-        "hour" => Err(format!(
-            "{n} hours does not divide the day (1, 2, 3, 4, 6, 8, 12, or 24 do); \
-             give five cron fields"
-        )),
-        _ => unreachable!("unit is one of second, minute, hour"),
-    })
-}
-
-/// A 5-field cron expression; every field is a list of atoms or ranges with
-/// optional steps, the atoms numeric within their field's range or a month
-/// or weekday name.
-fn valid_cron_expression(schedule: &str) -> bool {
-    const MONTHS: [&str; 12] = [
-        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    ];
-    const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-    let fields: Vec<&str> = schedule.split_whitespace().collect();
-    let [minute, hour, day, month, weekday] = fields.as_slice() else {
-        return false;
-    };
-    valid_cron_field(minute, 0, 59, &[])
-        && valid_cron_field(hour, 0, 23, &[])
-        && valid_cron_field(day, 1, 31, &[])
-        && valid_cron_field(month, 1, 12, &MONTHS)
-        && valid_cron_field(weekday, 0, 7, &WEEKDAYS)
-}
-
-/// One cron field: a comma list of `atom`, `atom-atom`, or either with a
-/// `/step` (a positive integer); `*` stands for the whole range.
-fn valid_cron_field(field: &str, min: u32, max: u32, names: &[&str]) -> bool {
-    let atom = |token: &str| {
-        if let Ok(value) = token.parse::<u32>() {
-            return (min..=max).contains(&value);
-        }
-        names.iter().any(|name| token.eq_ignore_ascii_case(name))
-    };
-    field.split(',').all(|item| {
-        let (base, step) = item
-            .split_once('/')
-            .map_or((item, None), |(b, s)| (b, Some(s)));
-        let step_ok = step.is_none_or(|s| s.parse::<u32>().is_ok_and(|n| n > 0));
-        let base_ok = match base.split_once('-') {
-            Some((from, to)) => atom(from) && atom(to),
-            None => base == "*" || atom(base),
-        };
-        step_ok && base_ok
-    })
+    Ok(pgokf_service::service::admin::validate_cron_schedule(raw)?)
 }
 
 /// Whether a catalog failure carries this `SQLSTATE` (used to tell "no
@@ -5814,17 +5607,7 @@ async fn admin_settings_page(
 
 async fn admin_embeddings_sync(State(app): State<Shared>, session: Session) -> PageResult {
     let person = admin(&session)?;
-    let Some(trigger) = app.embed_sync_trigger.as_ref() else {
-        return Err(AppError::bad_request(
-            "On-demand embedding sync requires OKF_EMBED_LISTEN_CHANNEL, OKF_EMBED_ENDPOINT, \
-             OKF_EMBED_MODEL, and OKF_PG_WRITER_URL.",
-        ));
-    };
-    trigger.notify_one();
-    eprintln!(
-        "pgokf-web: {} triggered an on-demand embedding sync",
-        person.actor()
-    );
+    app.service.trigger_embed_sync(&person)?;
     Ok(AdminTab::Settings.redirect_with("Embedding sync triggered."))
 }
 
@@ -5942,14 +5725,8 @@ struct AdminBundleForm {
 /// bundle's cross-writer advisory lock. The rebuild needs `store_source`
 /// on; when it is off the action answers with the workflow's readable
 /// refusal, which names the admin step.
-async fn refresh_one_bundle(app: &App, writer: &Db, id: i64) -> Result<SyncOutcome, AppError> {
-    if matches!(app.db.bundle_source(id).await?, Some((kind, _)) if kind == "content") {
-        let store = open_store(app, id).await?.map_err(AppError::bad_request)?;
-        ensure_store_sources(&store, writer).await?;
-        return apply_change(app, writer, &store, Vec::new(), &[]).await;
-    }
-    let _one_at_a_time = app.rebuilds.lock().await;
-    Ok(writer.refresh_bundle(id).await?)
+async fn refresh_one_bundle(app: &App, _writer: &Db, id: i64) -> Result<SyncOutcome, AppError> {
+    Ok(app.service.refresh_bundle(id).await?)
 }
 
 async fn admin_bundles(
@@ -7039,25 +6816,12 @@ async fn api_bundle_tree(
     State(app): State<Shared>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
-    let (entries, truncated) = capped(app.db.bundle_tree(id, TREE_CAP + 1).await?, TREE_CAP);
-    Ok(Json(serde_json::json!({
-        "bundle_id": id,
-        "truncated": truncated,
-        "entries": entries,
-    })))
-}
-
-/// Keep at most `cap` rows of a listing fetched with one extra row, and say
-/// whether that extra row existed (the listing was cut).
-fn capped<T>(mut rows: Vec<T>, cap: i64) -> (Vec<T>, bool) {
-    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
-    let truncated = rows.len() > cap;
-    rows.truncate(cap);
-    (rows, truncated)
+    let report = app.service.bundle_tree(id, TREE_CAP).await?;
+    Ok(Json(serde_json::to_value(report).unwrap_or(Value::Null)))
 }
 
 async fn api_bundles(State(app): State<Shared>) -> Result<Json<Value>, AppError> {
-    let stats = app.db.catalog_stats().await?;
+    let stats = app.service.bundles().await?;
     Ok(Json(serde_json::to_value(stats).unwrap_or(Value::Null)))
 }
 
@@ -7107,20 +6871,11 @@ async fn api_graph(
     Query(params): Query<ConceptParams>,
 ) -> Result<Json<Value>, AppError> {
     let hops = parse_hops(&params.hops);
-    let graph = app
-        .db
-        .graph(bundle_id, &concept_id, hops, EdgeSource::Both)
-        .await?;
-    if graph.nodes.is_empty() {
-        return Err(AppError::not_found("This concept"));
-    }
-    Ok(Json(graph_json(
-        Some((bundle_id, &concept_id)),
-        hops,
-        &graph,
-        ColorBy::Hops,
-        EdgeSource::Both,
-    )))
+    Ok(Json(
+        app.service
+            .concept_graph(bundle_id, &concept_id, hops, EdgeSource::Both)
+            .await?,
+    ))
 }
 
 /// Nodes drawn by the catalog-wide explorer at most, and by default.
@@ -8259,14 +8014,7 @@ async fn concept_resource(
     State(app): State<Shared>,
     Path((bundle_id, concept_id)): Path<(i64, String)>,
 ) -> PageResult {
-    let found = match app.db.exact_bytes(bundle_id, &concept_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return Err(AppError::not_found("The stored bytes of this concept")),
-        Err(error) if crate::db::classify(&error) == Failure::InvalidInput => {
-            return Err(AppError::not_found("The stored bytes of this concept"));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let found = app.service.concept_resource(bundle_id, &concept_id).await?;
     let content_type = safe_media_type(&found.media_type);
     Ok((
         [
@@ -8289,7 +8037,7 @@ async fn concept_resource(
 /// A media type from the catalog as a response header value: only the
 /// `type/subtype` grammar is trusted, text types get a charset, and anything
 /// else is served as an opaque stream.
-fn safe_media_type(media_type: &str) -> String {
+pub(crate) fn safe_media_type(media_type: &str) -> String {
     let well_formed = media_type.len() <= 100
         && media_type.split_once('/').is_some_and(|(t, sub)| {
             !t.is_empty()
@@ -8356,29 +8104,8 @@ async fn plugins_zip(State(app): State<Shared>, Query(params): Query<PluginParam
     if let Some(problem) = form.problems() {
         return Err(AppError::bad_request(problem));
     }
-    if selection.is_empty() {
-        return Err(AppError::bad_request(
-            "give a query, a bundle, a type, a tag, or concept ids to build a plugin",
-        ));
-    }
-    // Shed rather than queue: a build holds a pooled reader and up to a few
-    // hundred audited reads for its whole run, so waiting ones would pile onto
-    // the in-flight limit and the connection pool. When the few slots are
-    // taken, the caller is told to come back rather than made to wait.
-    let _building = app.builds.try_acquire().map_err(|_| {
-        AppError::with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "The catalog is busy building plugins; try again in a moment.",
-        )
-    })?;
-    let mut client = app.db.checkout().await?;
     let options = build_options(&app, &form, &chosen, base_model);
-    let plugin = pgokf_workspace::build_in_transaction(client.client_mut(), &options, &selection)
-        .await
-        .map_err(workspace_error)?;
-    client.finish();
-    let bytes = pgokf_workspace::zip(&plugin)?;
-    let filename = format!("{}-{}.zip", plugin.name, plugin.target);
+    let built = app.service.build_plugin_zip(&options, &selection).await?;
     Ok((
         [
             (
@@ -8387,11 +8114,11 @@ async fn plugins_zip(State(app): State<Shared>, Query(params): Query<PluginParam
             ),
             (
                 header::CONTENT_DISPOSITION,
-                HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                HeaderValue::from_str(&format!("attachment; filename=\"{}\"", built.filename))
                     .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
             ),
         ],
-        bytes,
+        built.bytes,
     )
         .into_response())
 }
@@ -8464,71 +8191,7 @@ async fn static_asset(Path(file): Path<String>) -> PageResult {
 pub(crate) mod filters {
     use std::fmt::Display;
 
-    /// Percent-encode a query-string value (RFC 3986 unreserved characters
-    /// pass through; everything else, including `/`, is encoded).
-    pub(crate) fn percent_encode(value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        for byte in value.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(byte as char);
-                }
-                _ => {
-                    use std::fmt::Write as _;
-                    let _ = write!(out, "%{byte:02X}");
-                }
-            }
-        }
-        out
-    }
-
-    /// Percent-decode a query-string value (`+` decodes as a space, as in
-    /// form encoding). Invalid escapes pass through unchanged.
-    pub(crate) fn percent_decode(value: &str) -> String {
-        fn hex(byte: u8) -> Option<u8> {
-            match byte {
-                b'0'..=b'9' => Some(byte - b'0'),
-                b'a'..=b'f' => Some(byte - b'a' + 10),
-                b'A'..=b'F' => Some(byte - b'A' + 10),
-                _ => None,
-            }
-        }
-        let bytes = value.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                b'%' if i + 2 < bytes.len() => {
-                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                        out.push(hi * 16 + lo);
-                        i += 3;
-                    } else {
-                        out.push(b'%');
-                        i += 1;
-                    }
-                }
-                byte => {
-                    out.push(byte);
-                    i += 1;
-                }
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    /// Encode a concept id for a path: each `/`-separated segment is
-    /// percent-encoded, the separators are kept.
-    pub(crate) fn encode_path(value: &str) -> String {
-        value
-            .split('/')
-            .map(percent_encode)
-            .collect::<Vec<_>>()
-            .join("/")
-    }
+    pub(crate) use pgokf_service::url::{encode_path, percent_decode, percent_encode};
 
     /// `{{ concept_id|urlencode_path }}`.
     #[allow(clippy::unnecessary_wraps)]
@@ -8616,7 +8279,8 @@ pub(crate) mod filters {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use pgokf_service::service::capped;
     use tower::ServiceExt as _;
 
     use super::*;
@@ -10717,6 +10381,7 @@ mod tests {
             }),
             mode: Mode::Users,
             peer: None,
+            via_service_token: false,
         };
 
         // Act & Assert
@@ -10732,26 +10397,27 @@ mod tests {
 
     /// An App with dead pools, for tests of gates that run before any
     /// statement is issued.
-    fn test_app(writer: Option<Db>) -> App {
+    pub(crate) fn test_app(writer: Option<Db>) -> App {
         App {
-            db: crate::db::dead_db(),
-            writer,
-            mcp_tokens: None,
+            service: Arc::new(CatalogService::new(
+                pgokf_service::service::CatalogServiceConfig {
+                    db: crate::db::dead_db(),
+                    writer,
+                    mcp_tokens: None,
+                    stores: crate::store::Stores::default(),
+                    embedder: None,
+                    embed_sync_trigger: None,
+                    producer: None,
+                    catalog_name: "test".to_owned(),
+                    tenant: None,
+                    version: "0".to_owned(),
+                },
+            )),
             auth: Authenticator::Anonymous,
+            service_token: None,
             trusted_proxies: crate::auth::TrustedProxies::default(),
-            rebuilds: tokio::sync::Mutex::new(()),
-            builds: tokio::sync::Semaphore::new(MAX_PLUGIN_BUILDS),
-            stores: crate::store::Stores::default(),
-            embedder: None,
-            embed_sync_trigger: None,
-            producer: None,
-            catalog_name: "test".to_owned(),
             portal_url: None,
             portal_label: crate::config::DEFAULT_PORTAL_LABEL.to_owned(),
-            tenant: None,
-            version: "0".to_owned(),
-            registry_visible: None,
-            registry_rows: None,
         }
     }
 
@@ -10766,6 +10432,7 @@ mod tests {
             }),
             mode: Mode::Users,
             peer: None,
+            via_service_token: false,
         };
 
         // Act & Assert: without a writer connection the action is
@@ -11418,6 +11085,7 @@ mod tests {
             }),
             mode: Mode::Users,
             peer: None,
+            via_service_token: false,
         }
     }
 

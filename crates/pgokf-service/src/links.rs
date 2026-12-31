@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 /// What to render for one body link destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LinkTarget {
+pub enum LinkTarget {
     /// Not a bundle-internal concept reference (external URL, in-page anchor,
     /// a non-Markdown file): render the href as written.
     Keep,
@@ -26,7 +26,7 @@ pub(crate) enum LinkTarget {
 }
 
 /// Rewrites body hrefs to concept pages using the catalog's own resolution.
-pub(crate) struct Resolver<'a> {
+pub struct Resolver<'a> {
     concept_path: &'a str,
     /// Normalized target path to the concept page href.
     targets: HashMap<&'a str, String>,
@@ -35,7 +35,8 @@ pub(crate) struct Resolver<'a> {
 impl<'a> Resolver<'a> {
     /// `targets` maps each resolved outgoing link's normalized `target_path`
     /// to the href of its concept page.
-    pub(crate) fn new(concept_path: &'a str, targets: HashMap<&'a str, String>) -> Self {
+    #[must_use]
+    pub fn new(concept_path: &'a str, targets: HashMap<&'a str, String>) -> Self {
         Self {
             concept_path,
             targets,
@@ -43,7 +44,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// Classify one body href.
-    pub(crate) fn resolve(&self, href: &str) -> LinkTarget {
+    #[must_use]
+    pub fn resolve(&self, href: &str) -> LinkTarget {
         let href = href.trim();
         if href.is_empty() || href.starts_with('#') {
             return LinkTarget::Keep;

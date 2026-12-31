@@ -1,23 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Display groupings over concept type strings.
 //!
 //! The catalog stores concept types as free-form strings set by each
 //! producer, so the schema has no type-group concept: grouping is a
-//! presentation concern of the web UI. This module is a label layer over the
-//! types a query actually observes (the `type` facet buckets), never a
-//! closed list: a known type is shown under its group's label, and every
-//! type no known group claims lands under "Other", so a new producer's types
-//! are always visible and filterable instead of silently disappearing.
+//! presentation concern of the catalog UI and service API. This module is a
+//! label layer over the types a query actually observes (the `type` facet
+//! buckets), never a closed list: a known type is shown under its group's
+//! label, and every type no known group claims lands under "Other", so a new
+//! producer's types are always visible and filterable instead of silently
+//! disappearing.
 //!
 //! Group selection travels in its own `type_group` parameter, never encoded
 //! inside the legacy `type` parameter, so every exact type string keeps
 //! working verbatim - no prefix is reserved and no producer type can be
 //! reinterpreted as a group.
 
+use serde::Serialize;
+
 use crate::db::Facet;
 
 /// The group every unclaimed observed type falls into.
-pub(crate) const OTHER_SLUG: &str = "other";
-pub(crate) const OTHER_LABEL: &str = "Other";
+pub const OTHER_SLUG: &str = "other";
+/// Display label for [`OTHER_SLUG`].
+pub const OTHER_LABEL: &str = "Other";
 
 /// The known groups as `(slug, label, member type strings)`, in sidebar
 /// display order. Membership is a default labelling, not an exhaustive
@@ -42,7 +47,8 @@ const KNOWN_GROUPS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// The slug of the group a type string displays under.
-pub(crate) fn slug_of(concept_type: &str) -> &'static str {
+#[must_use]
+pub fn slug_of(concept_type: &str) -> &'static str {
     KNOWN_GROUPS
         .iter()
         .find(|(_, _, members)| members.contains(&concept_type))
@@ -50,7 +56,8 @@ pub(crate) fn slug_of(concept_type: &str) -> &'static str {
 }
 
 /// The display label of a group slug, for result summaries.
-pub(crate) fn label_of(slug: &str) -> String {
+#[must_use]
+pub fn label_of(slug: &str) -> String {
     if slug == OTHER_SLUG {
         return OTHER_LABEL.to_owned();
     }
@@ -61,7 +68,8 @@ pub(crate) fn label_of(slug: &str) -> String {
 }
 
 /// Whether the slug names a group the UI offers ("Other" included).
-pub(crate) fn is_known_slug(slug: &str) -> bool {
+#[must_use]
+pub fn is_known_slug(slug: &str) -> bool {
     slug == OTHER_SLUG || KNOWN_GROUPS.iter().any(|(s, _, _)| *s == slug)
 }
 
@@ -70,7 +78,8 @@ pub(crate) fn is_known_slug(slug: &str) -> bool {
 /// known groups and in observation order for "Other" (the observed types no
 /// known group claims). `None` for a slug that names no group. An empty
 /// expansion is a filter that matches nothing, never "no filter".
-pub(crate) fn expand_group(slug: &str, observed: &[String]) -> Option<Vec<String>> {
+#[must_use]
+pub fn expand_group(slug: &str, observed: &[String]) -> Option<Vec<String>> {
     if slug == OTHER_SLUG {
         let mut types: Vec<String> = observed
             .iter()
@@ -93,8 +102,8 @@ pub(crate) fn expand_group(slug: &str, observed: &[String]) -> Option<Vec<String
 }
 
 /// One group's bucket of observed types, for the sidebar controls.
-#[derive(Debug, Clone)]
-pub(crate) struct GroupView {
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupView {
     pub slug: &'static str,
     pub label: &'static str,
     /// The summed count of the observed member buckets.
@@ -107,7 +116,13 @@ pub(crate) struct GroupView {
 /// group order. Groups with no observed members are left out (the callers
 /// re-add a selected-but-empty group so a round-tripped choice stays
 /// visible); "Other" appears exactly when unknown types were observed.
-pub(crate) fn groups_from_facets(observed: &[Facet]) -> Vec<GroupView> {
+///
+/// # Panics
+///
+/// Never panics in practice: [`slug_of`] only returns declared slugs present
+/// in the group table.
+#[must_use]
+pub fn groups_from_facets(observed: &[Facet]) -> Vec<GroupView> {
     let mut groups: Vec<GroupView> = KNOWN_GROUPS
         .iter()
         .map(|(slug, label, _)| GroupView {

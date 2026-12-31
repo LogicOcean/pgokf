@@ -10,6 +10,7 @@ members = [
     "crates/pgokf-mcp",
     "crates/pgokf-pgconn",
     "crates/pgokf-process-handle",
+    "crates/pgokf-service",
     "crates/pgokf-web",
     "crates/pgokf-workspace",
     "crates/pgokf-verifier",

@@ -51,6 +51,7 @@ pgokf-companion = { version = "=0.8.0", path = "../pgokf-companion", features = 
     "mcp-token",
 ] }
 pgokf-pgconn = { version = "=0.8.0", path = "../pgokf-pgconn" }
+pgokf-service = { version = "=0.8.0", path = "../pgokf-service" }
 pgokf-workspace = { version = "=0.8.0", path = "../pgokf-workspace" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
@@ -63,6 +64,7 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 tower = { version = "0.5", features = ["limit"] }
 
 [dev-dependencies]
+pgokf-service = { version = "=0.8.0", path = "../pgokf-service", features = ["test-support"] }
 # `ServiceExt::oneshot` drives the real router in the route tests.
 tower = { version = "0.5", features = ["util"] }
 

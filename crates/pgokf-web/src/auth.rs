@@ -46,93 +46,154 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// What a person may do, as a ladder: each role holds every role below it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Role {
-    /// Read everything the reader role can see (the default for everyone).
-    Viewer,
-    /// Upload documents into a content bundle.
-    Uploader,
-    /// Edit or delete documents in a content bundle.
-    Editor,
-    /// Approve documents (record a human verification) or send them back.
-    Approver,
-    /// Everything, reserved for operators.
-    Admin,
-}
+pub(crate) use pgokf_service::identity::{Principal, Role, valid_subject};
 
-impl Role {
-    /// Every role, lowest first.
-    pub(crate) const fn all() -> &'static [Role] {
-        &[
-            Role::Viewer,
-            Role::Uploader,
-            Role::Editor,
-            Role::Approver,
-            Role::Admin,
-        ]
-    }
+/// Minimum length in bytes of a configured `--service-token` / `OKF_WEB_SERVICE_TOKEN`.
+pub(crate) const MIN_SERVICE_TOKEN_BYTES: usize = 32;
 
-    /// The identifier used in files, flags, and headers.
-    pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Role::Viewer => "viewer",
-            Role::Uploader => "uploader",
-            Role::Editor => "editor",
-            Role::Approver => "approver",
-            Role::Admin => "admin",
-        }
-    }
+/// Delegated actor header accepted strictly alongside a verified service bearer token.
+pub(crate) const SERVICE_ACTOR_HEADER: &str = "x-pgokf-actor";
+/// Delegated role header accepted strictly alongside a verified service bearer token.
+pub(crate) const SERVICE_ROLE_HEADER: &str = "x-pgokf-role";
 
-    pub(crate) fn parse(id: &str) -> Option<Self> {
-        let id = id.trim();
-        Self::all().iter().copied().find(|r| r.id() == id)
-    }
-
-    /// Whether this role holds `required` (the ladder).
-    pub(crate) fn allows(self, required: Role) -> bool {
-        self >= required
-    }
-}
-
-impl fmt::Display for Role {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.id())
-    }
-}
-
-/// An authenticated person.
+/// Failure mode when authenticating a service bearer token request on `/api/v1/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Principal {
-    /// The stable identifier (a login name or an email), safe for an OKF
-    /// actor string.
-    pub subject: String,
-    /// What the page shows.
-    pub display: String,
-    pub role: Role,
+pub(crate) enum ServiceTokenError {
+    /// Token is missing/invalid or service token auth is disabled (HTTP 401).
+    Unauthorized(&'static str),
+    /// Token verified, but delegated `X-Pgokf-Actor` or `X-Pgokf-Role` is invalid (HTTP 400).
+    BadRequest(&'static str),
 }
 
-impl Principal {
-    /// The OKF actor written into documents this person touches.
-    pub(crate) fn actor(&self) -> String {
-        format!("human:{}", self.subject)
+/// Opt-in constant-time service bearer token verifier scoped strictly to `/api/v1/*`.
+#[derive(Clone)]
+pub(crate) struct ServiceTokenAuth {
+    digest: [u8; 32],
+    max_role: Role,
+}
+
+impl fmt::Debug for ServiceTokenAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceTokenAuth")
+            .field("digest", &"[REDACTED]")
+            .field("max_role", &self.max_role)
+            .finish()
     }
 }
 
-/// The longest subject accepted from a header, a provider, or a sign-in.
-const SUBJECT_MAX: usize = 128;
+impl ServiceTokenAuth {
+    /// Construct a verifier from a raw secret token (>= 32 bytes) and ceiling role.
+    pub(crate) fn new(token: &str, max_role: Role) -> Result<Self> {
+        if token.len() < MIN_SERVICE_TOKEN_BYTES {
+            bail!(
+                "--service-token (OKF_WEB_SERVICE_TOKEN) must be at least \
+                 {MIN_SERVICE_TOKEN_BYTES} bytes"
+            );
+        }
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        Ok(Self { digest, max_role })
+    }
 
-/// A subject is one token of plain characters: letters, digits, and the
-/// punctuation found in logins and email addresses. Anything else (spaces,
-/// control characters, YAML syntax) is refused so the actor string it
-/// becomes stays a single, unambiguous identifier.
-pub(crate) fn valid_subject(subject: &str) -> bool {
-    !subject.is_empty()
-        && subject.len() <= SUBJECT_MAX
-        && subject
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | '+'))
+    /// Constant-time SHA-256 verification via `aws-lc-rs`.
+    pub(crate) fn verify(&self, candidate: &str) -> bool {
+        let candidate_digest: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        aws_lc_rs::constant_time::verify_slices_are_equal(&self.digest, &candidate_digest).is_ok()
+    }
+
+    /// Authenticate a bearer token and resolve optional delegated actor/role headers.
+    pub(crate) fn authenticate(
+        &self,
+        bearer: &str,
+        headers: &HeaderMap,
+    ) -> Result<Principal, ServiceTokenError> {
+        if !self.verify(bearer) {
+            return Err(ServiceTokenError::Unauthorized("Invalid service token."));
+        }
+        let mut actor_values = headers.get_all(SERVICE_ACTOR_HEADER).iter();
+        let subject = match actor_values.next() {
+            None => "service".to_owned(),
+            Some(value) => {
+                if actor_values.next().is_some() {
+                    return Err(ServiceTokenError::BadRequest(
+                        "Duplicate X-Pgokf-Actor header.",
+                    ));
+                }
+                let raw = value
+                    .to_str()
+                    .map_err(|_| ServiceTokenError::BadRequest("Invalid X-Pgokf-Actor header."))?;
+                let trimmed = raw.trim();
+                if !valid_subject(trimmed) {
+                    return Err(ServiceTokenError::BadRequest(
+                        "Invalid X-Pgokf-Actor header.",
+                    ));
+                }
+                trimmed.to_owned()
+            }
+        };
+        let mut role_values = headers.get_all(SERVICE_ROLE_HEADER).iter();
+        let role = match role_values.next() {
+            None => self.max_role,
+            Some(value) => {
+                if role_values.next().is_some() {
+                    return Err(ServiceTokenError::BadRequest(
+                        "Duplicate X-Pgokf-Role header.",
+                    ));
+                }
+                let raw = value
+                    .to_str()
+                    .map_err(|_| ServiceTokenError::BadRequest("Invalid X-Pgokf-Role header."))?;
+                let requested = Role::parse(raw).ok_or(ServiceTokenError::BadRequest(
+                    "Invalid X-Pgokf-Role header.",
+                ))?;
+                requested.min(self.max_role)
+            }
+        };
+        Ok(Principal {
+            display: subject.clone(),
+            subject,
+            role,
+        })
+    }
+}
+
+/// Parsed state of `Authorization` header(s) for service bearer token auth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BearerHeader<'a> {
+    /// No `Authorization` header (or a single non-Bearer scheme).
+    Absent,
+    /// Single well-formed `Authorization: Bearer <token>`.
+    Token(&'a str),
+    /// Duplicate `Authorization` headers, non-UTF-8 value, or malformed/empty `Bearer` scheme.
+    Malformed,
+}
+
+/// Inspect all `Authorization` headers fail-closed.
+/// Multiple `Authorization` headers or any malformed/empty `Bearer` header
+/// returns [`BearerHeader::Malformed`] so `/api/v1/*` rejects with `401` and
+/// never falls back to anonymous `Mode::None` or cookies.
+pub(crate) fn bearer_token(headers: &HeaderMap) -> BearerHeader<'_> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return BearerHeader::Absent;
+    };
+    if values.next().is_some() {
+        return BearerHeader::Malformed;
+    }
+    let Ok(text) = first.to_str() else {
+        return BearerHeader::Malformed;
+    };
+    let trimmed = text.trim();
+    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bearer") {
+        let rest = &trimmed[6..];
+        if rest.starts_with(char::is_whitespace) {
+            let token = rest.trim();
+            if !token.is_empty() {
+                return BearerHeader::Token(token);
+            }
+        }
+        return BearerHeader::Malformed;
+    }
+    BearerHeader::Absent
 }
 
 /// How identities reach the server.
@@ -1469,6 +1530,9 @@ pub(crate) struct Session {
     /// Where the request came from, when the server records it. The
     /// sign-in throttle keys on it so one person cannot lock out another.
     pub peer: Option<IpAddr>,
+    /// `true` ONLY when authenticated by a verified service bearer token on
+    /// `/api/v1/*`, allowing `same_origin_writes` to skip browser CSRF checks.
+    pub via_service_token: bool,
 }
 
 impl Session {
@@ -1477,6 +1541,7 @@ impl Session {
             principal: None,
             mode,
             peer: None,
+            via_service_token: false,
         }
     }
 
@@ -2713,5 +2778,127 @@ mod tests {
             Some("xyz")
         );
         assert_eq!(cookie_value(&headers, "zzz"), None);
+    }
+
+    #[test]
+    fn service_token_auth_verifies_clamps_role_validates_actor_and_redacts_debug() {
+        // Arrange
+        let secret = "s3cr3t-service-token-at-least-32-bytes-long";
+        assert!(ServiceTokenAuth::new("too-short", Role::Admin).is_err());
+        let auth = ServiceTokenAuth::new(secret, Role::Approver).expect("valid verifier");
+
+        // Redacted Debug never exposes secret or digest bytes.
+        let debug = format!("{auth:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(secret));
+
+        // Wrong token fails closed.
+        let empty = HeaderMap::new();
+        assert_eq!(
+            auth.authenticate("wrong-token", &empty),
+            Err(ServiceTokenError::Unauthorized("Invalid service token."))
+        );
+
+        // Bare valid token resolves to service subject with max_role.
+        let bare = auth.authenticate(secret, &empty).expect("valid");
+        assert_eq!(bare.subject, "service");
+        assert_eq!(bare.actor(), "human:service");
+        assert_eq!(bare.role, Role::Approver);
+
+        // Valid token with delegated actor and higher role clamps to max_role.
+        let mut delegated = HeaderMap::new();
+        delegated.insert(SERVICE_ACTOR_HEADER, HeaderValue::from_static("alice"));
+        delegated.insert(SERVICE_ROLE_HEADER, HeaderValue::from_static("admin"));
+        let clamped = auth.authenticate(secret, &delegated).expect("valid");
+        assert_eq!(clamped.subject, "alice");
+        assert_eq!(clamped.actor(), "human:alice");
+        assert_eq!(clamped.role, Role::Approver);
+
+        // Lower requested role is respected.
+        delegated.insert(SERVICE_ROLE_HEADER, HeaderValue::from_static("editor"));
+        let narrowed = auth.authenticate(secret, &delegated).expect("valid");
+        assert_eq!(narrowed.role, Role::Editor);
+
+        // Invalid actor header fails closed with BadRequest.
+        let mut bad_actor = HeaderMap::new();
+        bad_actor.insert(
+            SERVICE_ACTOR_HEADER,
+            HeaderValue::from_static("alice smith"),
+        );
+        assert!(matches!(
+            auth.authenticate(secret, &bad_actor),
+            Err(ServiceTokenError::BadRequest(_))
+        ));
+
+        // Unknown role header fails closed with BadRequest.
+        let mut bad_role = HeaderMap::new();
+        bad_role.insert(SERVICE_ROLE_HEADER, HeaderValue::from_static("owner"));
+        assert!(matches!(
+            auth.authenticate(secret, &bad_role),
+            Err(ServiceTokenError::BadRequest(_))
+        ));
+
+        // Duplicate X-Pgokf-Actor fails closed with BadRequest.
+        let mut dup_actor = HeaderMap::new();
+        dup_actor.append(SERVICE_ACTOR_HEADER, HeaderValue::from_static("alice"));
+        dup_actor.append(SERVICE_ACTOR_HEADER, HeaderValue::from_static("bob"));
+        assert!(matches!(
+            auth.authenticate(secret, &dup_actor),
+            Err(ServiceTokenError::BadRequest(_))
+        ));
+
+        // Duplicate X-Pgokf-Role fails closed with BadRequest.
+        let mut dup_role = HeaderMap::new();
+        dup_role.append(SERVICE_ROLE_HEADER, HeaderValue::from_static("viewer"));
+        dup_role.append(SERVICE_ROLE_HEADER, HeaderValue::from_static("admin"));
+        assert!(matches!(
+            auth.authenticate(secret, &dup_role),
+            Err(ServiceTokenError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn bearer_token_rejects_duplicate_and_malformed_authorization_headers() {
+        // Absent
+        let empty = HeaderMap::new();
+        assert_eq!(bearer_token(&empty), BearerHeader::Absent);
+
+        // Single valid Bearer
+        let mut valid = HeaderMap::new();
+        valid.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc123"),
+        );
+        assert_eq!(bearer_token(&valid), BearerHeader::Token("abc123"));
+
+        // Duplicate Authorization headers (even if one is valid Bearer) -> Malformed
+        let mut dup = HeaderMap::new();
+        dup.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc123"),
+        );
+        dup.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer xyz789"),
+        );
+        assert_eq!(bearer_token(&dup), BearerHeader::Malformed);
+
+        let mut mixed = HeaderMap::new();
+        mixed.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic Zm9vOmJhcg=="),
+        );
+        mixed.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc123"),
+        );
+        assert_eq!(bearer_token(&mixed), BearerHeader::Malformed);
+
+        // Malformed Bearer variants -> Malformed
+        for bad in ["Bearer", "Bearer   ", "BearerNoSpace"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::AUTHORIZATION, HeaderValue::from_static(bad));
+            assert_eq!(bearer_token(&h), BearerHeader::Malformed, "{bad:?}");
+        }
     }
 }
